@@ -43,7 +43,19 @@ def _daily_rows():
         conn.close()
 
 
-@pytest.mark.parametrize("url", ["/student", "/student/", "/student/tasks/V01", "/student/tasks/XL-A02"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/student",
+        "/student/",
+        "/student/tasks/V01",
+        "/student/tasks/XL-A02",
+        "/student?q=F2&status=defense",
+        "/student/tasks/F2?tab=help",
+        "/student/tasks/course%2Ftask%20one?tab=defense",
+        "/student/tasks/unknown-task",
+    ],
+)
 def test_student_entry_points_are_public_and_no_store(client, url):
     response = client.get(url)
     assert response.status_code == 200
