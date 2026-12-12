@@ -4,6 +4,8 @@
 Тут только минимальные схемы, чтобы роутеры компилировались.
 """
 
+from datetime import date
+
 from pydantic import BaseModel, Field, model_serializer
 
 
@@ -112,6 +114,19 @@ class ProgressRow(BaseModel):
     passed_tests: int
     total_tests: int
     last_run_at: str | None = None
+
+
+class ProgressActivityDay(BaseModel):
+    date: date
+    checks: int = Field(ge=1)
+
+
+class ProgressActivity(BaseModel):
+    """Inclusive UTC date bounds with entries only for days with saved checks."""
+
+    start_date: date
+    end_date: date
+    days: list[ProgressActivityDay]
 
 
 class CheckRequest(BaseModel):

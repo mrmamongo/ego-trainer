@@ -2,7 +2,7 @@
   "name": "ego-trainer",
   "displayName": "Cogito",
   "description": "Cogito: тренажёр для начинающих разработчиков — решай задачи, проверяй код и отслеживай прогресс",
-  "version": "0.2.6",
+  "version": "0.2.15",
   "publisher": "ego-trainer",
   "engines": {
     "vscode": "^1.106.0"
@@ -24,8 +24,14 @@
         "category": "Cogito"
       },
       {
+        "command": "ego.vibe",
+        "title": "Вайбкодинг",
+        "category": "Cogito"
+      },
+      {
         "command": "ego.login",
         "title": "Войти",
+        "icon": "$(sign-in)",
         "category": "Cogito"
       },
       {
@@ -172,7 +178,10 @@
     ],
     "viewsContainers": {
       "activitybar": [{ "id": "cogito", "title": "Cogito", "icon": "media/cogito.svg" }],
-      "secondarySidebar": [{ "id": "cogito-assistant", "title": "Cogito · Ассистент", "icon": "$(comment-discussion)" }]
+      "secondarySidebar": [
+        { "id": "cogito-assistant", "title": "Cogito · Ассистент", "icon": "$(comment-discussion)" },
+        { "id": "cogito-vibe", "title": "Cogito · Вайбкодинг", "icon": "$(sparkle)" }
+      ]
     },
     "views": {
       "cogito": [
@@ -192,6 +201,9 @@
       ],
       "cogito-assistant": [
         { "id": "egoAssistant", "type": "webview", "name": "Учебный ассистент", "icon": "$(comment-discussion)" }
+      ],
+      "cogito-vibe": [
+        { "id": "egoVibe", "type": "webview", "name": "Вайбкодинг", "icon": "$(sparkle)" }
       ]
     },
     "viewsWelcome": [
@@ -207,7 +219,8 @@
         },
         { "command": "ego.dashboard", "when": "view == egoTaskTree", "group": "navigation@2" },
         { "command": "ego.login", "when": "view == egoTaskTree && !ego.loggedIn && !ego.offline", "group": "navigation@3" },
-        { "command": "ego.logout", "when": "view == egoTaskTree && ego.loggedIn && !ego.offline", "group": "navigation@4" }
+        { "command": "ego.logout", "when": "view == egoTaskTree && ego.loggedIn && !ego.offline", "group": "navigation@4" },
+        { "command": "ego.login", "when": "view == egoVibe", "group": "navigation" }
       ],
       "view/item/context": [
         {
@@ -316,6 +329,9 @@
     "typescript": "^5.9.3"
   },
   "dependencies": {
-    "marked": "^18.0.6"
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "marked": "^18.0.6",
+    "yaml": "2.9.1"
   }
 }

@@ -15,9 +15,17 @@ const egorProgress = [
   { task_id: 'V02', version: '1.0.0', status: 'passed', solution_hash: 'h2', attempts: 2, passed_tests: 3, total_tests: 3, last_run_at: '2026-10-24T07:00:00Z' },
   { task_id: 'V03', version: '1.0.0', status: 'failed', solution_hash: 'h3', attempts: 1, passed_tests: 1, total_tests: 3, last_run_at: '2026-10-24T07:10:00Z' },
   { task_id: 'F2', version: '1.0.0', status: 'partial', solution_hash: 'h4', attempts: 1, passed_tests: 2, total_tests: 4, last_run_at: '2026-10-24T07:20:00Z' },
+  { task_id: 'XL-A02', version: '0.9.0', status: 'passed', solution_hash: 'old', attempts: 1, passed_tests: 3, total_tests: 3, last_run_at: '2026-10-22T07:20:00Z' },
 ];
+const activityWindow = { start_date: '2025-10-25', end_date: '2026-10-24' };
+const egorActivity = { ...activityWindow, days: [
+  { date: '2025-10-25', checks: 5 },
+  { date: '2026-10-22', checks: 1 },
+  { date: '2026-10-23', checks: 2 },
+  { date: '2026-10-24', checks: 21 },
+] };
 
-async function mockApi(page, { username = 'Егор', progress = egorProgress } = {}) {
+async function mockApi(page, { username = 'Егор', progress = egorProgress, activity = egorActivity } = {}) {
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.route('**/*', async (route) => {
@@ -30,6 +38,7 @@ async function mockApi(page, { username = 'Егор', progress = egorProgress } 
     if (path === '/auth/login' && request.method() === 'POST') return json({ access_token: 'test-token' });
     if (path === '/auth/me') return json({ id: 'egor', username, role: 'student' });
     if (path === '/tasks') return json(tasks);
+    if (path === '/projects') return json([{ id: 'python', name: 'Python с нуля', order: 0 }, { id: 'xl', name: 'XL-A', order: 1 }]);
     const taskMatch = path.match(/^\/tasks\/([^/]+)$/);
     if (taskMatch) {
       const id = decodeURIComponent(taskMatch[1]);
@@ -39,7 +48,12 @@ async function mockApi(page, { username = 'Егор', progress = egorProgress } 
     const hintsMatch = path.match(/^\/tasks\/([^/]+)\/hints$/);
     if (hintsMatch) return json({ hints: [{ level: 1, title: 'Начни с примера', content: 'Посмотри, **как меняется значение**.' }, { level: 2, title: 'Проверь порядок', content: 'Строки выполняются сверху вниз.' }] });
     if (path === '/progress/me') return json(progress);
+    if (path === '/progress/me/activity') {
+      expect(request.headers().authorization).toBe('Bearer test-token');
+      return json(activity);
+    }
     if (path === '/progress/me/understanding') return json([{ task_id: 'V01', version: '1.0.0', solution_hash: 'h1', understanding: 'confirmed', created_at: '2026-10-23T10:10:00Z' }]);
+    if (path === '/progress/me/breakdown') return json({ detail: 'Not found' }, 404);
     if (path === '/ai/me') return json({ enabled: true, defense_required: true, available: true, reason: 'available', balance_usd: '5' });
     if (path === '/lessons') return json([lesson]);
     if (path === '/lessons/v-assignment') return json({ ...lesson, body_md: lessonBody });
@@ -58,39 +72,308 @@ async function expectNoOverflow(page) {
   expect(dimensions.scroll).toBeLessThanOrEqual(dimensions.width);
 }
 
-test('guest sees friendly login on desktop and mobile and can sign in', async ({ page }) => {
+const calendarDateFormat = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'long', timeZone: 'UTC' });
+function calendarDetail(date, checks) {
+  return `${calendarDateFormat.format(new Date(`${date}T00:00:00Z`))} · ${checks}`;
+}
+
+test('browser sign-in for VS Code confirms the current account without loading the course', async ({ page }) => {
   const errors = await mockApi(page);
+  const state = 's'.repeat(43);
+  const ticket = 't'.repeat(43);
+  const callback = `vscode://ego-trainer.ego-trainer/auth/forgejo/callback?windowId=14&state=${state}&ticket=${ticket}`;
+  let catalogRequests = 0;
+  let completionRequests = 0;
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (/^\/(tasks|projects|progress|lessons)(\/|$)/.test(path)) catalogRequests++;
+  });
+  await page.route('**/auth/editor/complete', async (route) => {
+    completionRequests++;
+    expect(route.request().method()).toBe('POST');
+    expect(route.request().headers().authorization).toBe('Bearer test-token');
+    expect(route.request().postDataJSON()).toEqual({ state });
+    await route.fulfill({ json: { callback_url: callback } });
+  });
+
+  await page.goto(`/student?editor_login=${state}`);
+  const login = async () => {
+    await expect(page.getByRole('heading', { name: 'Войти в Cogito для VS Code' })).toBeVisible();
+    await page.getByLabel('Логин').fill('egor');
+    await page.getByLabel('Пароль').fill('password');
+    await page.getByRole('button', { name: 'Войти →' }).click();
+  };
+  const approve = page.getByRole('button', { name: 'Подключить VS Code как Егор' });
+  await login();
+  await expect(approve).toBeVisible();
+  expect(completionRequests).toBe(0);
+  await page.getByRole('button', { name: 'Сменить аккаунт' }).click();
+  expect(await page.evaluate(() => localStorage.getItem('ego_student_token'))).toBeNull();
+  await login();
+  await approve.click();
+  await expect(page.getByRole('link', { name: 'Открыть VS Code' })).toHaveAttribute('href', callback);
+  await expect(page.locator('#dashboard')).toBeHidden();
+  expect(new URL(page.url()).searchParams.get('editor_login')).toBe(state);
+  expect(completionRequests).toBe(1);
+  expect(catalogRequests).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test('browser sign-in for VS Code rejects a callback with unexpected parameters', async ({ page }) => {
+  await mockApi(page);
+  await signIn(page);
+  const state = 's'.repeat(43);
+  const ticket = 't'.repeat(43);
+  await page.route('**/auth/editor/complete', (route) => route.fulfill({ json: {
+    callback_url: `vscode-insiders://ego-trainer.ego-trainer/auth/forgejo/callback?state=${state}&ticket=${ticket}&token=test-token`,
+  } }));
+  await page.goto(`/student?editor_login=${state}`);
+  await page.getByRole('button', { name: 'Подключить VS Code как Егор' }).click();
+  await expect(page.getByRole('alert')).toContainText('Не удалось проверить ссылку возврата.');
+  await expect(page.locator('#editor-login-return')).not.toHaveAttribute('href');
+});
+
+const vibeAccess = {
+  enabled: true, granted: true, has_key: false, base_url: 'https://models.example.test/v1',
+  models: ['pilot/coding-model'], token_limit: 100000, tokens_used: 1200, window_hours: 24,
+};
+
+test('vibe direct link checks access without requiring the course catalog', async ({ page }) => {
+  await mockApi(page);
+  await signIn(page);
+  let catalogRequests = 0;
+  let keyRequests = 0;
+  await page.route(/\/(tasks|progress\/me)$/, (route) => {
+    catalogRequests++;
+    return route.fulfill({ status: 503, json: { detail: 'Catalog unavailable' } });
+  });
+  await page.route('**/vibe/access', async (route) => {
+    expect(route.request().headers().authorization).toBe('Bearer test-token');
+    await route.fulfill({ json: { ...vibeAccess, granted: false } });
+  });
+  await page.route('**/vibe/key', (route) => {
+    keyRequests++;
+    return route.fulfill({ status: 403 });
+  });
+  await page.goto('/student?view=vibe');
+  await expect(page.getByRole('heading', { name: 'Вайбкодинг' })).toBeVisible();
+  await expect(page.getByText('За доступом обратись к наставнику.', { exact: false })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Получить API-ключ' })).toHaveCount(0);
+  expect(catalogRequests).toBe(0);
+  expect(keyRequests).toBe(0);
+});
+
+test('vibe reveals the API key on demand and clears it on navigation and logout', async ({ page }) => {
+  await mockApi(page);
+  await signIn(page);
+  const secret = 'vibe-test-secret';
+  let keyRequests = 0;
+  await page.route('**/vibe/access', (route) => route.fulfill({ json: { ...vibeAccess, has_key: keyRequests > 0 } }));
+  await page.route('**/vibe/key', async (route) => {
+    expect(route.request().method()).toBe('POST');
+    expect(route.request().headers().authorization).toBe('Bearer test-token');
+    keyRequests++;
+    await route.fulfill({ json: { api_key: secret } });
+  });
+  await page.goto('/student');
+  await expect(page.getByRole('heading', { name: 'Мой прогресс', level: 1 })).toBeVisible();
+  await page.getByRole('link', { name: 'Вайбкодинг' }).click();
+  await expect(page.getByText('https://models.example.test/v1')).toBeVisible();
+  await expect(page.getByText('pilot/coding-model')).toBeVisible();
+  await expect(page.getByText('24 ч', { exact: true })).toBeVisible();
+  await expect(page.getByText(/100\s*000 токенов/)).toBeVisible();
+  await expect(page.getByText(/1\s*200 токенов/)).toBeVisible();
+  expect(keyRequests).toBe(0);
+  await page.getByRole('button', { name: 'Получить API-ключ' }).click();
+  const key = page.getByRole('textbox', { name: 'API-ключ', exact: true });
+  await expect(key).toHaveValue(secret);
+  expect(await key.getAttribute('value')).toBeNull();
+  expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain(secret);
+  await page.evaluate(() => {
+    window.vibeClipboard = '';
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async (value) => { window.vibeClipboard = value; },
+    } });
+  });
+  await page.getByRole('button', { name: 'Копировать', exact: true }).click();
+  await expect(page.getByText('API-ключ скопирован.')).toBeVisible();
+  expect(await page.evaluate(() => window.vibeClipboard)).toBe(secret);
+  await page.evaluate(() => { delete window.vibeClipboard; });
+
+  const formerField = await key.elementHandle();
+  await page.getByRole('link', { name: 'Cogito — личный кабинет' }).click();
+  await expect(page).toHaveURL('/student');
+  expect(await formerField.evaluate((element) => element.value)).toBe('');
+  await page.goBack();
+  await expect(page.getByRole('button', { name: 'Показать API-ключ' })).toBeVisible();
+  await expect(key).toHaveCount(0);
+  await page.getByRole('button', { name: 'Показать API-ключ' }).click();
+  await expect(key).toHaveValue(secret);
+  const logoutField = await key.elementHandle();
+  await page.getByRole('button', { name: 'Выйти из аккаунта' }).click();
+  expect(await logoutField.evaluate((element) => element.value)).toBe('');
+  await expect(page.getByRole('heading', { name: 'Рад тебя видеть!' })).toBeVisible();
+});
+
+test('vibe ignores a pending key response after leaving the view', async ({ page }) => {
+  await mockApi(page);
+  await signIn(page);
+  await page.route('**/vibe/access', (route) => route.fulfill({ json: vibeAccess }));
+  let releaseKey;
+  const pendingKey = new Promise((resolve) => { releaseKey = resolve; });
+  await page.route('**/vibe/key', async (route) => {
+    await pendingKey;
+    await route.fulfill({ json: { api_key: 'late-test-secret' } }).catch(() => {});
+  });
+  await page.goto('/student?view=vibe');
+  const firstKeyRequest = page.waitForRequest('**/vibe/key');
+  await page.getByRole('button', { name: 'Получить API-ключ' }).click();
+  await firstKeyRequest;
+  await page.getByRole('link', { name: 'Cogito — личный кабинет' }).click();
+  await expect(page).toHaveURL('/student');
+  await page.getByRole('link', { name: 'Вайбкодинг' }).click();
+  releaseKey();
+  await expect(page.getByRole('button', { name: 'Получить API-ключ' })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'API-ключ', exact: true })).toHaveCount(0);
+});
+
+test('guest sees friendly login and opens the private dashboard after signing in', async ({ page }) => {
+  const errors = await mockApi(page);
+  const activityRequests = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/progress/me/activity') activityRequests.push(request);
+  });
   await page.goto('/student');
   await expect(page.getByRole('heading', { name: 'Рад тебя видеть!' })).toBeVisible();
   await page.screenshot({ path: 'test-results/guest-desktop.png', fullPage: true });
   await page.setViewportSize({ width: 375, height: 812 });
   await expectNoOverflow(page);
   await page.screenshot({ path: 'test-results/guest-mobile.png', fullPage: true });
+  await expect(page.getByRole('heading', { name: 'Мой прогресс', level: 1 })).toHaveCount(0);
+  expect(activityRequests).toHaveLength(0);
   await page.getByLabel('Логин').fill('egor');
   await page.getByLabel('Пароль').fill('password');
   await page.getByRole('button', { name: 'Войти →' }).click();
-  await expect(page).toHaveURL(/\/student\/tasks\/V02$/);
-  await expect(page.locator('.reader-page')).toBeVisible();
+  await expect(page).toHaveURL('/student');
+  await expect(page.getByRole('heading', { name: 'Мой прогресс', level: 1 })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Календарь проверок' })).toBeVisible();
+  expect(activityRequests).toHaveLength(1);
+  await page.getByRole('button', { name: 'Выйти из аккаунта' }).click();
+  await expect(page.getByRole('heading', { name: 'Рад тебя видеть!' })).toBeVisible();
+  await expect(page.locator('button[data-date]')).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
-test('empty progress opens the first task and fits a phone', async ({ page }) => {
-  const errors = await mockApi(page, { progress: [] });
+test('guest can sign in on a direct task link and stays on that task', async ({ page }) => {
+  await mockApi(page);
+  await page.goto('/student/tasks/F10');
+  await expect(page.getByRole('heading', { name: 'Рад тебя видеть!' })).toBeVisible();
+  await expect(page.locator('.reader-page')).toHaveCount(0);
+  await page.getByLabel('Логин').fill('egor');
+  await page.getByLabel('Пароль').fill('password');
+  await page.getByRole('button', { name: 'Войти →' }).click();
+  await expect(page).toHaveURL('/student/tasks/F10');
+  await expect(page.getByRole('heading', { name: 'Возвращаем результат', exact: true })).toBeVisible();
+});
+
+test('dashboard counts credited tasks once and keeps the next task one click away', async ({ page }) => {
+  const errors = await mockApi(page);
   await signIn(page);
   await page.goto('/student');
-  await expect(page).toHaveURL(/\/student\/tasks\/V01$/);
-  await expect(page.getByRole('heading', { name: 'Первая переменная', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Мой прогресс', level: 1 })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Прогресс по проектам', level: 2 })).toBeVisible();
+  await expect(page.getByRole('progressbar', { name: 'Прогресс по проекту «Python с нуля»' })).toHaveAttribute('aria-valuenow', '20');
+  await expect(page.getByRole('progressbar', { name: 'Прогресс по проекту «XL-A»' })).toHaveAttribute('aria-valuenow', '0');
+  await expect(page.locator('.sidebar-progress-head')).toContainText('1 из 6');
+  const next = page.getByRole('link', { name: /Читать условие/ });
+  await expect(next).toHaveAttribute('href', '/student/tasks/V02');
+  await next.click();
+  await expect(page).toHaveURL(/\/student\/tasks\/V02$/);
+  await expect(page.getByRole('heading', { name: 'Переменные и типы', exact: true })).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL('/student');
+  await expect(page.getByRole('heading', { name: 'Мой прогресс', level: 1 })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('empty progress shows an empty calendar and a link to the first task', async ({ page }) => {
+  const errors = await mockApi(page, { progress: [], activity: { ...activityWindow, days: [] } });
+  await signIn(page);
+  await page.goto('/student');
+  await expect(page).toHaveURL('/student');
+  await expect(page.getByRole('link', { name: /Читать условие/ })).toHaveAttribute('href', '/student/tasks/V01');
   await expect(page.locator('.sidebar-progress-head')).toContainText('0 из 6');
+  await expect(page.getByText('За этот период проверок пока нет.')).toBeVisible();
+  const calendar = page.getByRole('group', { name: 'Календарь проверок' });
+  await expect(calendar.locator('button[data-date]')).toHaveCount(365);
   await page.setViewportSize({ width: 375, height: 812 });
   await expectNoOverflow(page);
   await page.screenshot({ path: 'test-results/empty-mobile.png', fullPage: true });
   expect(errors).toEqual([]);
 });
 
-test('desktop sidebar selects, searches and opens a clean task page', async ({ page }) => {
+test('calendar displays exact UTC day counts and moves selection with arrow keys', async ({ page }) => {
   const errors = await mockApi(page);
   await signIn(page);
   await page.goto('/student');
+  await expect(page.getByRole('heading', { name: 'Активность', level: 2 })).toBeVisible();
+  const calendar = page.getByRole('group', { name: 'Календарь проверок' });
+  const days = calendar.locator('button[data-date]');
+  await expect(days).toHaveCount(365);
+  await expect(days.first()).toHaveAttribute('data-date', activityWindow.start_date);
+  await expect(days.last()).toHaveAttribute('data-date', activityWindow.end_date);
+  await days.last().click();
+  await expect(page.getByText(calendarDetail('2026-10-24', '21 проверка'), { exact: true })).toBeVisible();
+  await page.keyboard.press('ArrowUp');
+  await expect(calendar.locator('[data-date="2026-10-23"]')).toBeFocused();
+  await expect(page.getByText(calendarDetail('2026-10-23', '2 проверки'), { exact: true })).toBeVisible();
+  await page.keyboard.press('ArrowLeft');
+  await expect(calendar.locator('[data-date="2026-10-16"]')).toBeFocused();
+  await expect(page.getByText(calendarDetail('2026-10-16', '0 проверок'), { exact: true })).toBeVisible();
+  await page.screenshot({ path: 'test-results/dashboard-desktop.png', fullPage: true });
+  expect(errors).toEqual([]);
+});
+
+test.describe('dashboard on a touch screen', () => {
+  test.use({ hasTouch: true, viewport: { width: 375, height: 812 } });
+
+  test('limits overflow to the calendar and shows exact counts after a tap', async ({ page }) => {
+    await mockApi(page);
+    await signIn(page);
+    await page.goto('/student');
+    const calendar = page.getByRole('group', { name: 'Календарь проверок' });
+    await expect(calendar).toBeVisible();
+    await expectNoOverflow(page);
+    expect(await calendar.locator('.activity-scroll').evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true);
+    await calendar.locator('button[data-date="2026-10-22"]').tap();
+    await expect(page.getByText(calendarDetail('2026-10-22', '1 проверка'), { exact: true })).toBeVisible();
+    await page.screenshot({ path: 'test-results/dashboard-mobile.png', fullPage: true });
+  });
+});
+
+test('activity can be retried without hiding the next task or project progress', async ({ page }) => {
+  await mockApi(page);
+  await signIn(page);
+  let requests = 0;
+  await page.route('**/progress/me/activity', async (route) => {
+    requests++;
+    expect(route.request().headers().authorization).toBe('Bearer test-token');
+    if (requests === 1) return route.fulfill({ status: 503, json: { detail: 'Activity temporarily unavailable' } });
+    return route.fulfill({ json: egorActivity });
+  });
+  await page.goto('/student');
+  await expect(page.getByText('Не удалось загрузить активность.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Прогресс по проектам', level: 2 })).toBeVisible();
+  await expect(page.getByRole('link', { name: /Читать условие/ })).toHaveAttribute('href', '/student/tasks/V02');
+  await page.getByRole('button', { name: 'Повторить загрузку' }).click();
+  await expect(page.getByRole('group', { name: 'Календарь проверок' })).toBeVisible();
+  expect(requests).toBe(2);
+});
+
+test('desktop sidebar selects, searches and opens a clean task page', async ({ page }) => {
+  const errors = await mockApi(page);
+  await signIn(page);
+  await page.goto('/student/tasks/V02');
   await expect(page).toHaveURL(/\/student\/tasks\/V02$/);
   await expect(page.locator('#course-sidebar')).toBeVisible();
   await expect(page.locator('[data-task-link="V02"]')).toHaveAttribute('aria-current', 'page');
@@ -151,11 +434,30 @@ test('dark theme persists and keeps the reader usable', async ({ page }) => {
   await signIn(page);
   await page.goto('/student/tasks/V02');
   await expect(page.getByRole('heading', { name: 'Переменные и типы', exact: true })).toBeVisible();
+  const activeTask = page.locator('#sidebar-catalog [data-task-link="V02"]');
+  const otherTask = page.locator('#sidebar-catalog [data-task-link="V01"]');
+  await expect(activeTask).toHaveAttribute('aria-current', 'page');
+  const lightActive = await activeTask.evaluate(node => getComputedStyle(node).backgroundColor);
+  await otherTask.hover();
+  const lightHover = await otherTask.evaluate(node => getComputedStyle(node).backgroundColor);
   const lightBackground = await page.locator('body').evaluate((node) => getComputedStyle(node).backgroundColor);
   await page.locator('#theme-toggle').click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   const darkBackground = await page.locator('body').evaluate((node) => getComputedStyle(node).backgroundColor);
   expect(darkBackground).not.toBe(lightBackground);
+  const darkActive = await activeTask.evaluate(node => getComputedStyle(node).backgroundColor);
+  expect(darkActive).not.toBe(lightActive);
+  await activeTask.hover();
+  await expect(activeTask).toHaveCSS('background-color', darkActive);
+  await otherTask.hover();
+  const darkPaper = await page.locator('#view-content').evaluate(node => getComputedStyle(node).backgroundColor);
+  expect(darkPaper).not.toBe(lightHover);
+  await expect(otherTask).toHaveCSS('background-color', darkPaper);
+  await otherTask.focus();
+  await page.keyboard.press('Tab');
+  await expect(activeTask).toBeFocused();
+  await expect(activeTask).toHaveCSS('outline-width', '2px');
+  await expect(activeTask).toHaveCSS('outline-offset', '-2px');
   await page.screenshot({ path: 'test-results/task-dark-desktop.png', fullPage: true });
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');

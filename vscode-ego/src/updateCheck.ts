@@ -18,6 +18,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
+import type { EgoDiscovery } from './discovery';
 import {
     AUTO_CHECK_DELAY_MS,
     CHECK_INTERVAL_MS,
@@ -46,6 +47,7 @@ export interface UpdateCheckDeps {
     currentVersion: string;
     /** Configured `ego.serverUrl`. */
     serverUrl: string;
+    discovery?: () => Promise<EgoDiscovery | null>;
     /** Workspace `.ego/config.yaml` mode, when a workspace is open. */
     mode: () => Promise<string | null | undefined>;
     /** Diagnostic sink (output channel); the UI stays quiet on automatic failures. */
@@ -59,17 +61,18 @@ class UpdateError extends Error {
     }
 }
 
-async function fetchLatest(serverUrl: string, currentVersion: string): Promise<LatestRelease> {
+async function fetchLatest(serverUrl: string, currentVersion: string, latestUrl?: string): Promise<LatestRelease> {
     const base = normalizedBaseUrl(serverUrl);
     if (!base) throw new UpdateError('не указан адрес сервера Cogito (настройка ego.serverUrl).');
     let response: Response;
     try {
-        response = await fetch(`${base}${LATEST_PATH}`, {
+        response = await fetch(latestUrl ?? `${base}${LATEST_PATH}`, {
             headers: {
                 Accept: 'application/json',
                 'X-Cogito-Extension-Version': currentVersion,
             },
             signal: AbortSignal.timeout(10_000),
+            ...(latestUrl ? { redirect: 'error' as const } : {}),
         });
     } catch (error) {
         throw new UpdateError(`сервер недоступен (${updateErrorMessage(error)}).`);
@@ -83,13 +86,14 @@ async function fetchLatest(serverUrl: string, currentVersion: string): Promise<L
     return parseLatestRelease(await response.json().catch(() => null));
 }
 
-async function fetchVsix(serverUrl: string): Promise<Buffer> {
+async function fetchVsix(serverUrl: string, downloadUrl?: string): Promise<Buffer> {
     const base = normalizedBaseUrl(serverUrl);
     let response: Response;
     try {
-        response = await fetch(`${base}${DOWNLOAD_PATH}`, {
+        response = await fetch(downloadUrl ?? `${base}${DOWNLOAD_PATH}`, {
             headers: { Accept: 'application/octet-stream' },
             signal: AbortSignal.timeout(120_000),
+            ...(downloadUrl ? { redirect: 'error' as const } : {}),
         });
     } catch (error) {
         throw new UpdateError(`не удалось скачать файл (${updateErrorMessage(error)}).`);
@@ -100,13 +104,20 @@ async function fetchVsix(serverUrl: string): Promise<Buffer> {
     return Buffer.from(await response.arrayBuffer());
 }
 
-/** Ask `/extension/latest`; failures are logged and, unless quiet, shown. */
+interface UpdateCandidate {
+    release: LatestRelease;
+    downloadUrl?: string;
+}
+
+/** Ask the discovered latest-release endpoint; failures are logged and, unless quiet, shown. */
 async function checkLatest(
     deps: UpdateCheckDeps,
     quiet: boolean
-): Promise<LatestRelease | null> {
+): Promise<UpdateCandidate | null> {
     try {
-        return await fetchLatest(deps.serverUrl, deps.currentVersion);
+        const discovery = await deps.discovery?.();
+        const release = await fetchLatest(deps.serverUrl, deps.currentVersion, discovery?.extension_latest);
+        return { release, downloadUrl: discovery?.extension_download };
     } catch (error) {
         const message = updateErrorMessage(error);
         deps.log?.(`update check failed: ${message}`);
@@ -136,7 +147,7 @@ async function showNotes(release: LatestRelease): Promise<void> {
 }
 
 /** Download, verify (size + sha256) and install the release, then offer a reload. */
-async function installRelease(deps: UpdateCheckDeps, release: LatestRelease): Promise<void> {
+async function installRelease(deps: UpdateCheckDeps, { release, downloadUrl }: UpdateCandidate): Promise<void> {
     let stage = 'download';
     try {
         const data = await vscode.window.withProgress(
@@ -146,7 +157,7 @@ async function installRelease(deps: UpdateCheckDeps, release: LatestRelease): Pr
                 cancellable: false,
             },
             async () => {
-                const body = await fetchVsix(deps.serverUrl);
+                const body = await fetchVsix(deps.serverUrl, downloadUrl);
                 stage = 'verify';
                 const check = verifyDownload(body, release.sha256, release.size);
                 if (!check.ok) throw new UpdateError(`файл не прошёл проверку: ${check.error}`);
@@ -200,10 +211,11 @@ interface EvaluateOptions {
  */
 async function evaluateRelease(
     deps: UpdateCheckDeps,
-    release: LatestRelease,
+    candidate: UpdateCandidate,
     opts: EvaluateOptions
 ): Promise<boolean> {
     const { context, currentVersion } = deps;
+    const { release } = candidate;
     const newer = compareSemver(release.version, currentVersion) > 0;
     if (!newer) {
         if (!opts.automatic) {
@@ -242,7 +254,7 @@ async function evaluateRelease(
         return true;
     }
     if (choice === 'Обновить') {
-        await installRelease(deps, release);
+        await installRelease(deps, candidate);
     }
     return true;
 }

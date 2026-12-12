@@ -1,10 +1,10 @@
 /** Client proof stays in memory and is never included in the browser URL. */
 import { createHash, randomBytes } from 'node:crypto';
-import type { AuthResponse, ForgejoFlow } from './api';
+import type { AuthResponse, BrowserLoginFlow } from './api';
 
 interface LoginApi {
-    startForgejo(challenge: string, callbackUri: string): Promise<ForgejoFlow>;
-    exchangeForgejo(state: string, verifier: string, ticket: string): Promise<AuthResponse | { pending: true }>;
+    start(challenge: string, callbackUri: string): Promise<BrowserLoginFlow>;
+    exchange(state: string, verifier: string, ticket: string): Promise<AuthResponse | { pending: true }>;
 }
 
 export const FORGEJO_CALLBACK_PATH = '/auth/forgejo/callback';
@@ -43,7 +43,7 @@ export class ForgejoCallbacks {
     }
 }
 
-export async function runForgejoFlow(
+export async function runBrowserLoginFlow(
     api: LoginApi,
     callbackUri: string,
     callbacks: ForgejoCallbacks,
@@ -74,7 +74,7 @@ export async function runForgejoFlow(
         }
     });
     try {
-        const flow = await api.startForgejo(challenge, callbackUri);
+        const flow = await api.start(challenge, callbackUri);
         expectedState = flow.state;
         if (isCancelled()) return undefined;
         const deadline = Date.now() + Math.min(flow.expires_in, 300) * 1000;
@@ -90,14 +90,14 @@ export async function runForgejoFlow(
         while (!isCancelled() && Date.now() < deadline) {
             await pause();
             if (isCancelled()) return undefined;
-            if (failed) throw new Error('Вход через Forgejo не удался, либо регистрация закрыта.');
+            if (failed) throw new Error('Вход в браузере не завершился. Проверь доступ к аккаунту и попробуй снова.');
             if (!ticket) continue;
-            const result = await api.exchangeForgejo(flow.state, verifier, ticket);
+            const result = await api.exchange(flow.state, verifier, ticket);
             if (isCancelled()) return undefined;
             if (!('pending' in result)) return result;
         }
         if (isCancelled()) return undefined;
-        throw new Error('Время входа через Forgejo истекло. Запусти «Cogito: Войти» ещё раз.');
+        throw new Error('Время входа в браузере истекло. Запусти «Cogito: Войти» ещё раз.');
     } finally {
         unsubscribe();
     }

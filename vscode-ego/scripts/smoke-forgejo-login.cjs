@@ -4,7 +4,6 @@ const Module = require('node:module');
 const { createHash } = require('node:crypto');
 const originalLoad = Module._load;
 const state = 's'.repeat(43), ticket = 't'.repeat(43);
-const loginUrl = 'https://ego.example/auth/forgejo/authorize?state=' + state;
 const auth = { access_token: 'test-token', token_type: 'bearer', user_id: 'u', username: 'alice', role: 'student' };
 
 function uri(raw) {
@@ -13,7 +12,8 @@ function uri(raw) {
         query: parsed.search.slice(1), toString: () => raw };
 }
 
-async function scenario(name, mode) {
+async function scenario(name, mode, legacy = false) {
+    const loginUrl = `https://ego.example/auth/${legacy ? 'forgejo' : 'editor'}/authorize?state=${state}`;
     let handler, challenge, resolveChoice;
     let prompts = 0, copies = 0, exchanges = 0, starts = 0;
     const cancellation = { isCancellationRequested: false };
@@ -55,20 +55,37 @@ async function scenario(name, mode) {
     const context = { subscriptions: [] };
     try {
         delete require.cache[require.resolve('../out/forgejoLogin.js')];
-        const { registerForgejoUriHandler, forgejoLogin } = require('../out/forgejoLogin.js');
+        const { registerForgejoUriHandler, browserLogin } = require('../out/forgejoLogin.js');
+        const { EgoApiError } = require('../out/api.js');
         registerForgejoUriHandler(context);
-        const result = await forgejoLogin({
-            async authProviders() { return { forgejo: true, local: false }; },
+        const start = (proof, destination) => {
+            starts++; challenge = proof;
+            assert.equal(destination, 'vscode://ego-trainer.ego-trainer/auth/forgejo/callback?windowId=14');
+            return { state, authorization_url: loginUrl, expires_in: 300 };
+        };
+        const exchange = (returnedState, verifier, returnedTicket) => {
+            exchanges++;
+            assert.equal(returnedState, state); assert.equal(returnedTicket, ticket);
+            assert.equal(createHash('sha256').update(verifier).digest('base64url'), challenge);
+            return auth;
+        };
+        const result = await browserLogin({
+            async authProviders() { return { forgejo: legacy, local: !legacy }; },
+            async startEditorLogin(proof, destination) {
+                if (legacy) throw new EgoApiError('Not found', 404, '/auth/editor/start');
+                return start(proof, destination);
+            },
+            async exchangeEditorLogin(returnedState, verifier, returnedTicket) {
+                assert.ok(!legacy);
+                return exchange(returnedState, verifier, returnedTicket);
+            },
             async startForgejo(proof, destination) {
-                starts++; challenge = proof;
-                assert.equal(destination, 'vscode://ego-trainer.ego-trainer/auth/forgejo/callback?windowId=14');
-                return { state, authorization_url: loginUrl, expires_in: 300 };
+                assert.ok(legacy);
+                return start(proof, destination);
             },
             async exchangeForgejo(returnedState, verifier, returnedTicket) {
-                exchanges++;
-                assert.equal(returnedState, state); assert.equal(returnedTicket, ticket);
-                assert.equal(createHash('sha256').update(verifier).digest('base64url'), challenge);
-                return auth;
+                assert.ok(legacy);
+                return exchange(returnedState, verifier, returnedTicket);
             },
         });
         assert.equal(starts, 1);
@@ -97,4 +114,5 @@ async function scenario(name, mode) {
     await scenario('progress cancellation', 'progressCancel');
     await scenario('launcher exception then manual browser return', 'launcherThrows');
     await scenario('late notification action after completed login', 'staleChoice');
+    await scenario('older Forgejo server still returns through the browser', 'nativeCopy', true);
 })().catch(error => { console.error(error); process.exitCode = 1; });

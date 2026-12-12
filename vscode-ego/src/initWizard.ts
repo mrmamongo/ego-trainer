@@ -2,7 +2,7 @@
 
 import * as vscode from 'vscode';
 import { EgoApi, TaskMeta, type AuthResponse } from './api';
-import { forgejoLogin } from './forgejoLogin';
+import { browserLogin } from './forgejoLogin';
 import {
     createEgoSkeleton,
     generateStudentStubs,
@@ -14,6 +14,7 @@ import {
 } from './egoWorkspace';
 import { pullTasksToWorkspace } from './pullTasks';
 import { isPythonEnvReady } from './pythonSetup';
+import { bindVibeLogin } from './vibeAuth';
 
 const SECRET_KEY = 'ego.token';
 
@@ -22,7 +23,7 @@ export interface InitDeps {
     refreshTree: () => void;
 }
 
-/** Server mode: URL → health → login/register → .ego/ → pull all. */
+/** Server mode: URL → health → browser sign-in → .ego/ → pull all. */
 export async function runServerInit(
     context: vscode.ExtensionContext,
     deps: InitDeps
@@ -39,7 +40,7 @@ export async function runServerInit(
     });
     if (!url) return false;
 
-    const probe = new EgoApi(url);
+    const probe = EgoApi.forBootstrap(url);
     try {
         await probe.health();
     } catch (e) {
@@ -58,44 +59,14 @@ export async function runServerInit(
         .getConfiguration('ego')
         .update('serverUrl', url, vscode.ConfigurationTarget.Global);
 
-    let forgejoAuth: AuthResponse | null | undefined;
+    let auth: AuthResponse | undefined;
     try {
-        forgejoAuth = await forgejoLogin(probe);
+        auth = await browserLogin(probe);
     } catch (error) {
         vscode.window.showErrorMessage(`Cogito: не удалось войти — ${(error as Error).message}`);
         return false;
     }
-    if (forgejoAuth === undefined) return false;
-    let authMode: { mode: 'login' | 'register' } | undefined;
-    let username = '';
-    let password = '';
-    if (forgejoAuth === null) {
-        authMode = await vscode.window.showQuickPick(
-            [
-                { label: 'Я уже зарегистрирован', description: 'Войти', mode: 'login' as const },
-                { label: 'Я здесь впервые', description: 'Зарегистрироваться', mode: 'register' as const },
-            ],
-            { placeHolder: 'Войти или зарегистрироваться?', ignoreFocusOut: true }
-        );
-        if (!authMode) return false;
-
-        username = await vscode.window.showInputBox({
-            prompt: 'Логин',
-            ignoreFocusOut: true,
-        }) ?? '';
-        if (!username) return false;
-
-        password = await vscode.window.showInputBox({
-            prompt: 'Пароль',
-            password: true,
-            ignoreFocusOut: true,
-        }) ?? '';
-        if (!password) return false;
-    }
-
-    // Self-registration always creates a student; the server ignores any
-    // client-supplied role. No role picker is offered.
-    const role = 'student';
+    if (!auth) return false;
 
     return vscode.window.withProgress(
         {
@@ -104,35 +75,9 @@ export async function runServerInit(
             cancellable: false,
         },
         async (progress) => {
-            progress.report({ message: 'Вхожу в аккаунт…' });
-            let auth = forgejoAuth;
-            try {
-                if (!auth && authMode?.mode === 'register') {
-                    auth = await probe.register(username, password, role);
-                } else if (!auth) {
-                    auth = await probe.login(username, password);
-                }
-            } catch (e) {
-                if (authMode?.mode === 'register') {
-                    // Maybe already exists — try login.
-                    try {
-                        auth = await probe.login(username, password);
-                    } catch (e2) {
-                        vscode.window.showErrorMessage(
-                            `Cogito: не удалось авторизоваться — ${(e2 as Error).message}`
-                        );
-                        return false;
-                    }
-                } else {
-                    vscode.window.showErrorMessage(
-                        `Cogito: не удалось войти — ${(e as Error).message}`
-                    );
-                    return false;
-                }
-            }
-
             progress.report({ message: 'Создаю .ego/…' });
             await context.secrets.store(SECRET_KEY, auth.access_token);
+            await bindVibeLogin(context.globalState, probe.baseUrl, auth.access_token);
             probe.setToken(auth.access_token);
 
             try {

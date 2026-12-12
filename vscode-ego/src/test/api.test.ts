@@ -16,18 +16,58 @@ function mockFetch(status: number, body: unknown): void {
     })) as unknown as typeof fetch;
 }
 
-test('401 throws EgoApiError with path and login message', async () => {
-    mockFetch(401, {});
-    await assert.rejects(
-        new EgoApi('http://localhost:8000').me(),
-        (error: unknown) => {
+test('public sign-in requests omit a saved bearer while auth/me uses it', async () => {
+    const origin = 'https://cogito.example';
+    const calls: Array<[string, string | null]> = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        const authorization = new Headers(init?.headers).get('authorization');
+        calls.push([path, authorization]);
+        if (path === '/auth/providers' && authorization) {
+            return new Response(null, { status: 401 });
+        }
+        return new Response(JSON.stringify({ authorization_url: `${origin}/auth/forgejo/authorize` }));
+    }) as typeof fetch;
+    const api = new EgoApi(origin, 'previous-session');
+    await api.authProviders();
+    await api.login('student', 'test-password');
+    await api.register('student', 'test-password');
+    await api.startForgejo('challenge', 'vscode://ego-trainer.ego-trainer/auth/forgejo/callback');
+    await api.exchangeForgejo('state', 'verifier', 'ticket');
+    await api.startEditorLogin('challenge', 'vscode://ego-trainer.ego-trainer/auth/forgejo/callback');
+    await api.exchangeEditorLogin('state', 'verifier', 'ticket');
+    await api.me();
+    assert.deepEqual(calls, [
+        ['/auth/providers', null],
+        ['/auth/login', null],
+        ['/auth/register', null],
+        ['/auth/forgejo/start', null],
+        ['/auth/forgejo/exchange', null],
+        ['/auth/editor/start', null],
+        ['/auth/editor/exchange', null],
+        ['/auth/me', 'Bearer previous-session'],
+    ]);
+});
+
+test('401 reports the sign-in step and preserves the login hint for auth/me', async () => {
+    mockFetch(401, { detail: 'Unauthorized' });
+    const api = new EgoApi('https://cogito.example');
+    const cases = [
+        ['/auth/providers', () => api.authProviders(), 'Сервер отклонил запрос способов входа. Проверь адрес в «Cogito: Указать адрес сервера».'],
+        ['/auth/login', () => api.login('student', 'wrong-password'), 'Неверный логин или пароль.'],
+        ['/auth/forgejo/exchange', () => api.exchangeForgejo('state', 'verifier', 'ticket'), 'Forgejo не подтвердил вход. Начни вход заново.'],
+        ['/auth/editor/exchange', () => api.exchangeEditorLogin('state', 'verifier', 'ticket'), 'Сервер не подтвердил вход из браузера. Начни вход заново.'],
+        ['/auth/me', () => api.me(), 'Нужно войти: выполни «Cogito: Войти».'],
+    ] as const;
+    for (const [path, request, message] of cases) {
+        await assert.rejects(request, (error: unknown) => {
             assert.ok(error instanceof EgoApiError);
             assert.equal(error.status, 401);
-            assert.equal(error.path, '/auth/me');
-            assert.match(error.message, /Cogito: Войти/);
+            assert.equal(error.path, path);
+            assert.equal(error.message, message);
             return true;
-        }
-    );
+        });
+    }
 });
 
 test('Forgejo start sends a window-bound editor URI and rejects a foreign login origin', async () => {
@@ -49,6 +89,25 @@ test('Forgejo start sends a window-bound editor URI and rejects a foreign login 
     assert.equal((await api.startForgejo(challenge, callbackUri)).authorization_url, loginUrl);
     loginUrl = 'https://attacker.example/login';
     await assert.rejects(api.startForgejo(challenge, callbackUri), /не совпадает/);
+});
+
+test('editor login resolves a cabinet URL on the configured origin and refuses redirects', async () => {
+    const root = 'https://ego.example';
+    const callbackUri = 'vscode://ego-trainer.ego-trainer/auth/forgejo/callback?windowId=14';
+    const loginPath = '/auth/editor/authorize?state=' + 's'.repeat(43);
+    let address = loginPath;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        assert.equal(url, root + '/auth/editor/start');
+        assert.equal(init?.redirect, 'error');
+        assert.deepEqual(JSON.parse(String(init?.body)), {
+            code_challenge: 'c'.repeat(43), callback_uri: callbackUri,
+        });
+        return Response.json({ authorization_url: address });
+    }) as typeof fetch;
+    const api = new EgoApi(root);
+    assert.equal((await api.startEditorLogin('c'.repeat(43), callbackUri)).authorization_url, root + loginPath);
+    address = 'https://elsewhere.example' + loginPath;
+    await assert.rejects(api.startEditorLogin('c'.repeat(43), callbackUri), /не совпадает/);
 });
 
 test('403 throws EgoApiError with forbidden message', async () => {
@@ -83,6 +142,70 @@ test('successful requests return JSON', async () => {
     const value = { status: 'ok', version: '1.0.0' };
     mockFetch(200, value);
     assert.deepEqual(await new EgoApi('http://localhost:8000').health(), value);
+});
+
+test('bootstrap discovers API paths once before concurrent authenticated requests', async () => {
+    const calls: string[] = [];
+    const origin = 'https://cogito.example';
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname;
+        const authorization = new Headers(init?.headers).get('authorization');
+        calls.push(path);
+        if (path === '/.well-known/ego') {
+            assert.equal(authorization, null);
+            return Response.json({
+                version: 1, api: '/api/v2', student: '/student', panel: '/panel', ide: '/ide',
+                auth_providers: '/auth/methods', extension_latest: '/extension/latest',
+                extension_download: '/extension/download', vibe: '/gateway/v1',
+            });
+        }
+        assert.equal(init?.redirect, 'error');
+        if (path === '/auth/methods') {
+            assert.equal(authorization, null);
+            return Response.json({ forgejo: true, local: false });
+        }
+        assert.equal(path, '/api/v2/auth/me');
+        assert.equal(authorization, 'Bearer existing-session');
+        return Response.json({ user_id: 's-1', username: 'student', role: 'student' });
+    }) as typeof fetch;
+    const api = EgoApi.forBootstrap(origin, 'existing-session');
+    const [providers, account] = await Promise.all([api.authProviders(), api.me()]);
+    assert.equal(providers.forgejo, true);
+    assert.equal(account.user_id, 's-1');
+    assert.equal((await api.getDiscovery())?.vibe, `${origin}/gateway/v1`);
+    assert.deepEqual(calls, ['/.well-known/ego', '/auth/methods', '/api/v2/auth/me']);
+});
+
+test('bootstrap retains a configured legacy API path when discovery returns 404', async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+        const path = new URL(String(input)).pathname;
+        calls.push(path);
+        if (path === '/.well-known/ego') return new Response(null, { status: 404 });
+        assert.equal(path, '/old-cogito/health');
+        return Response.json({ status: 'ok' });
+    }) as typeof fetch;
+    const api = EgoApi.forBootstrap('https://cogito.example/old-cogito/');
+    assert.equal((await api.health()).status, 'ok');
+    assert.equal((await api.health()).status, 'ok');
+    assert.deepEqual(calls, ['/.well-known/ego', '/old-cogito/health', '/old-cogito/health']);
+});
+
+test('Vibe access and key requests use only the Cogito bearer and refuse redirects', async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        calls.push(`${init?.method} ${url}`);
+        assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer cogito-session');
+        assert.equal(init?.redirect, 'error');
+        assert.equal((init as (RequestInit & { cache?: string }) | undefined)?.cache, 'no-store');
+        return new Response(JSON.stringify(url.endsWith('/access')
+            ? { enabled: true, granted: true, models: ['mock/model'] }
+            : { api_key: 'sk-bf-personal' }));
+    }) as typeof fetch;
+    const api = new EgoApi('https://cogito.example', 'cogito-session');
+    assert.deepEqual((await api.getVibeAccess()).models, ['mock/model']);
+    assert.equal(await api.getVibeKey(), 'sk-bf-personal');
+    assert.deepEqual(calls, ['GET https://cogito.example/vibe/access', 'POST https://cogito.example/vibe/key']);
 });
 
 test('register serializes the student role', async () => {

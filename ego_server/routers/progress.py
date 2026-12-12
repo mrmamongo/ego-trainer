@@ -11,18 +11,27 @@ GET /progress/<student_id>:
   - Mentor/admin can list any student's progress.
   - Students can list their own progress (used by the VSCode extension).
   - Implemented in bmh.5.
+
+GET /progress/me/activity:
+  - The caller's saved checks grouped by UTC date for the last 365 days.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Response, status
 
 from ego_server.deps import CurrentUser, DbDep
-from ego_server.models import BreakdownDTO, ProgressPush, ProgressRow
+from ego_server.models import (
+    BreakdownDTO,
+    ProgressActivity,
+    ProgressActivityDay,
+    ProgressPush,
+    ProgressRow,
+)
 from ego_server.recommendations import breakdown
 
 
@@ -136,6 +145,29 @@ async def push_progress(body: ProgressPush, db: DbDep, user: CurrentUser) -> Pro
 @router.get("/me", response_model=list[ProgressRow])
 async def get_my_progress(db: DbDep, user: CurrentUser) -> list[ProgressRow]:
     return await get_progress(user["sub"], db, user)
+
+
+@router.get("/me/activity", response_model=ProgressActivity)
+async def get_my_activity(db: DbDep, user: CurrentUser, response: Response) -> ProgressActivity:
+    """Count the caller's recorded checks per UTC day for the last 365 days."""
+    end_date = datetime.now(timezone.utc).date()
+    start_date = end_date - timedelta(days=364)
+    next_date = end_date + timedelta(days=1)
+    # Both run writers store UTC ISO timestamps, so the date prefix is UTC.
+    rows = db.execute(
+        """SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS checks
+           FROM runs
+           WHERE student_id = ? AND created_at >= ? AND created_at < ?
+           GROUP BY day
+           ORDER BY day""",
+        (user["sub"], start_date.isoformat(), next_date.isoformat()),
+    ).fetchall()
+    response.headers["Cache-Control"] = "no-store"
+    return ProgressActivity(
+        start_date=start_date,
+        end_date=end_date,
+        days=[ProgressActivityDay(date=row["day"], checks=row["checks"]) for row in rows],
+    )
 
 
 @router.get("/me/understanding")

@@ -1,0 +1,186 @@
+import json
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from ego_server import config
+from ego_server.auth import create_token
+from ego_server.db import get_connection
+from ego_server.main import app
+from ego_server.routers import vibe
+
+
+class BifrostMock:
+    def __init__(self):
+        self.key = None
+        self.created = 0
+        self.raced = False
+        self.failed = False
+
+    def handle(self, request):
+        if self.failed:
+            return httpx.Response(500, json={"error": "private provider details"})
+        if request.method == "POST":
+            body = json.loads(request.content)
+            assert body["provider_configs"] == [
+                {
+                    "provider": "mock",
+                    "allowed_models": ["mock-small", "mock-large"],
+                    "key_ids": ["provider-key-id"],
+                },
+            ]
+            assert body["rate_limit"] == {"token_max_limit": 100, "token_reset_duration": "24h"}
+            self.created += 1
+            self.key = {"id": "vk-id", "value": "sk-bf-test", **body}
+            self.key["rate_limit"]["token_current_usage"] = 0
+            if self.raced:
+                return httpx.Response(409)
+            return httpx.Response(200, json={"virtual_key": self.key})
+        if request.url.path.endswith("/vk-id"):
+            return httpx.Response(200, json={"virtual_key": self.key})
+        assert request.url.params["redact_values"] == "true"
+        assert request.url.params["metadata_cogito_instance"] == "test"
+        keys = [{**self.key, "value": "sk-b****************test"}] if self.key else None
+        return httpx.Response(200, json={"virtual_keys": keys, "total_count": int(bool(keys))})
+
+
+@pytest.fixture
+def pilot(tmp_path, monkeypatch):
+    gateway = BifrostMock()
+    monkeypatch.setattr(config.settings, "db_path", tmp_path / "cogito.db")
+    monkeypatch.setattr(
+        config.settings,
+        "vibe",
+        config.VibeSettings(
+            instance="test",
+            admin_url="http://bifrost.test",
+            admin_username="pilot",
+            admin_password="test-secret",
+            base_url="http://bifrost.test/v1",
+            providers={
+                "mock": {
+                    "allowed_models": ["mock-small", "mock-large"],
+                    "key_ids": ["provider-key-id"],
+                }
+            },
+            student_limits={"approved": 100, "mentor": 100},
+            window_hours=24,
+        ),
+    )
+    monkeypatch.setattr(
+        vibe,
+        "open_management_client",
+        lambda settings: httpx.Client(
+            base_url=str(settings.admin_url),
+            transport=httpx.MockTransport(gateway.handle),
+        ),
+    )
+    with TestClient(app) as client:
+        connection = get_connection()
+        try:
+            connection.executemany(
+                "INSERT INTO students (id, username, role, password_hash, created_at) "
+                "VALUES (?, ?, ?, '', 'now')",
+                [
+                    ("approved", "approved", "student"),
+                    ("other", "other", "student"),
+                    ("mentor", "mentor", "mentor"),
+                ],
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        yield client, gateway
+
+
+def _auth(student_id):
+    token = create_token(user_id=student_id, username=student_id, role="student")
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_unapproved_accounts_cannot_provision_keys(pilot):
+    client, gateway = pilot
+    assert client.get("/vibe/access").status_code == 401
+    assert client.post("/vibe/key").status_code == 401
+    for student in ["other", "mentor"]:
+        access = client.get("/vibe/access", headers=_auth(student)).json()
+        assert access["enabled"] and not access["granted"]
+        assert client.post("/vibe/key", headers=_auth(student)).status_code == 403
+    assert gateway.created == 0
+
+
+@pytest.mark.parametrize("raced", [False, True])
+def test_key_is_reused_and_access_only_returns_usage(pilot, raced):
+    client, gateway = pilot
+    gateway.raced = raced
+    headers = _auth("approved")
+    before = client.get("/vibe/access", headers=headers)
+    assert before.status_code == 200 and not before.json()["has_key"]
+    assert before.json()["models"] == ["mock/mock-small", "mock/mock-large"]
+    for _ in range(2):
+        response = client.post("/vibe/key", headers=headers)
+        assert response.json() == {"api_key": "sk-bf-test"}
+        assert response.headers["cache-control"] == "no-store"
+    assert gateway.created == 1
+    gateway.key["rate_limit"]["token_current_usage"] = 42
+    after = client.get("/vibe/access", headers=headers)
+    assert after.json()["has_key"]
+    assert after.json()["tokens_used"] == 42
+    assert after.json()["token_limit"] == 100
+    assert after.json()["window_hours"] == 24
+    assert "sk-b" not in after.text
+
+
+def test_revoked_key_is_not_recreated_and_other_keys_are_not_revealed(pilot):
+    client, gateway = pilot
+    headers = _auth("approved")
+    assert client.post("/vibe/key", headers=headers).status_code == 200
+    gateway.key["is_active"] = False
+    assert client.post("/vibe/key", headers=headers).status_code == 403
+    assert gateway.created == 1
+    gateway.key["metadata"]["cogito_student"] = "foreign"
+    response = client.post("/vibe/key", headers=headers)
+    assert response.status_code == 503
+    assert "sk-b" not in response.text
+
+
+def test_gateway_error_is_sanitized_and_feature_can_be_disabled(pilot, monkeypatch):
+    client, gateway = pilot
+    gateway.failed = True
+    headers = _auth("approved")
+    for response in (
+        client.get("/vibe/access", headers=headers),
+        client.post("/vibe/key", headers=headers),
+    ):
+        assert response.status_code == 503
+        assert "private provider details" not in response.text
+    monkeypatch.setattr(config.settings, "vibe", None)
+    assert not client.get("/vibe/access", headers=headers).json()["enabled"]
+    assert client.post("/vibe/key", headers=headers).status_code == 404
+
+
+def test_vibe_uses_canonical_cogito_origin_when_no_gateway_url_is_explicit(pilot, monkeypatch):
+    client, _ = pilot
+    headers = _auth("approved")
+    assert (
+        client.get("/vibe/access", headers=headers).json()["base_url"] == "http://bifrost.test/v1"
+    )
+
+    monkeypatch.setattr(config.settings.vibe, "base_url", None)
+    monkeypatch.setattr(config.settings, "public_url", "https://cogito.example/")
+    before = client.get("/vibe/access", headers=headers)
+    assert before.status_code == 200
+    assert before.json()["base_url"] == "https://cogito.example/vibe/v1"
+    assert client.post("/vibe/key", headers=headers).status_code == 200
+    after = client.get("/vibe/access", headers=headers)
+    assert after.status_code == 200
+    assert after.json()["base_url"] == "https://cogito.example/vibe/v1"
+
+
+def test_same_origin_vibe_requires_an_explicit_cogito_origin(pilot, monkeypatch):
+    monkeypatch.setattr(config.settings.vibe, "base_url", None)
+    for bad_url in ("", "https://example.test/other", "http://example.test"):
+        monkeypatch.setattr(config.settings, "public_url", bad_url)
+        with pytest.raises(RuntimeError, match="EGO_PUBLIC_URL"):
+            config.validate_runtime_settings(config.settings)

@@ -18,7 +18,7 @@ import { DashboardView } from './dashboardView';
 import { TaskViewPanel } from './taskViewPanel';
 import { openTaskPy, openTaskWithView } from './openTask';
 import { readEgoConfig, writeEgoConfig, readManifest, type EgoMode } from './egoWorkspace';
-import { forgejoLogin, registerForgejoUriHandler } from './forgejoLogin';
+import { browserLogin, registerForgejoUriHandler } from './forgejoLogin';
 import { decideSession } from './sessionDecision';
 import { classifyAuthStatus, decideAuthStart, type AuthMeResult } from './authStatus';
 import { EgoApiError } from './api';
@@ -26,6 +26,9 @@ import { EgoStatusBar } from './statusBar';
 import { runOfflineCheck } from './offlineCheck';
 import { switchMode } from './modeSwitch';
 import { AssistantPanel } from './assistantPanel';
+import { bindVibeLogin, clearVibeLogin, hasVibeLogin } from './vibeAuth';
+import { VibeController, VibeUnavailable } from './vibeController';
+import { EgoDiscoveryError } from './discovery';
 import { setupPythonEnv } from './pythonSetup';
 import {
     checkStage, challengeFolderPath, openChallengeStage, openStageCommand, runChallenge, startChallenge,
@@ -46,6 +49,7 @@ const SECRET_KEY = 'ego.token';
 let api: EgoApi;
 let treeProvider: EgoTaskTreeProvider;
 let statusBar: EgoStatusBar;
+let vibeController: VibeController | undefined;
 /** The activation context, for the challenge commands (workspaceState). */
 let extensionContext: vscode.ExtensionContext | undefined;
 
@@ -56,8 +60,9 @@ async function recreateApi(context: vscode.ExtensionContext): Promise<void> {
         .get<string>('serverUrl', 'http://localhost:8000');
     const workspaceConfig = await readEgoConfig();
     const session = decideSession(workspaceConfig, await context.secrets.get(SECRET_KEY));
-    api = trackApiToken(new EgoApi(settingsUrl, session.apiToken), session.apiToken);
+    api = trackApiToken(EgoApi.forBootstrap(settingsUrl, session.apiToken), session.apiToken);
     treeProvider.updateApi(api);
+    vibeController?.accountChanged();
     void refreshAssistantAccess();
 }
 
@@ -83,7 +88,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     AssistantPanel.configure(context.extensionUri, () => api);
     AssistantPanel.register(context);
 
-    api = trackApiToken(new EgoApi(serverUrl, session.apiToken), session.apiToken);
+    api = trackApiToken(EgoApi.forBootstrap(serverUrl, session.apiToken), session.apiToken);
+    vibeController = new VibeController(() => {
+        if (!apiToken) throw new VibeUnavailable('Сначала выполни «Cogito: Войти».');
+        try {
+            if (hasVibeLogin(context.globalState, api.baseUrl, apiToken)) return api;
+        } catch { /* The configured server is not a supported origin. */ }
+        throw new VibeUnavailable('Подтверди вход на этом сервере командой «Cogito: Войти».');
+    }, context.globalStorageUri);
+    context.subscriptions.push(
+        vibeController,
+        vscode.window.registerWebviewViewProvider('egoVibe', vibeController.view),
+    );
+    const workspaceChanged = vscode.workspace.onDidChangeWorkspaceFolders?.(() => vibeController?.accountChanged());
+    if (workspaceChanged) context.subscriptions.push(workspaceChanged);
 
     // Tree view.
     // Lesson read flags live in globalState; the tree redraws when they change.
@@ -161,6 +179,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.commands.registerCommand('ego.assistant', (arg?: TaskMeta | TaskItem | string) =>
             withReady(() => cmdAssistant(resolveTaskId(arg)))
         ),
+        vscode.commands.registerCommand('ego.vibe', () => vscode.commands.executeCommand('egoVibe.focus')),
         // Setup / auth — no .ego/ required.
         vscode.commands.registerCommand('ego.login', () => cmdLogin(context)),
         vscode.commands.registerCommand('ego.logout', () => cmdLogout(context)),
@@ -368,9 +387,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         try {
             await api.me();
             await vscode.commands.executeCommand('setContext', 'ego.loggedIn', true);
-        } catch {
-            // Invalid tokens are cleared only while operating in server mode.
-            await context.secrets.delete(SECRET_KEY);
+        } catch (error) {
+            if (error instanceof EgoApiError && classifyAuthStatus(error.status) === 'unauthorized') {
+                await context.secrets.delete(SECRET_KEY);
+                await clearVibeLogin(context.globalState);
+                apiToken = undefined;
+                api.setToken(undefined);
+            }
         }
     }
     statusBar.setMode(session.status);
@@ -396,9 +419,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(scheduleUpdateCheck(updateDeps(context)));
 }
 
-export function deactivate(): void {
+export async function deactivate(): Promise<void> {
     AssistantPanel.close();
-    // Cleanup.
+    const controller = vibeController;
+    vibeController = undefined;
+    await controller?.shutdown();
 }
 
 // === Command implementations ===
@@ -422,18 +447,23 @@ async function applyLoggedInState(): Promise<void> {
 }
 
 /** Store a new token and restore the signed-in state. */
-async function startSession(context: vscode.ExtensionContext, token: string): Promise<void> {
+async function startSession(context: vscode.ExtensionContext, token: string, loginApi = api): Promise<void> {
+    if (api !== loginApi) throw new Error('Адрес сервера изменился во время входа. Повтори вход.');
     await context.secrets.store(SECRET_KEY, token);
+    await bindVibeLogin(context.globalState, loginApi.baseUrl, token);
     apiToken = token;
-    api.setToken(token);
+    loginApi.setToken(token);
+    vibeController?.accountChanged();
     await applyLoggedInState();
 }
 
 /** Clear the token and reset the signed-in state (shared by logout and expiry). */
 async function resetSession(context: vscode.ExtensionContext): Promise<void> {
     await context.secrets.delete(SECRET_KEY);
+    await clearVibeLogin(context.globalState);
     apiToken = undefined;
     api.setToken(undefined);
+    vibeController?.accountChanged();
     AssistantPanel.close();
     await vscode.commands.executeCommand('setContext', 'ego.loggedIn', false);
     await vscode.commands.executeCommand('setContext', 'ego.aiEnabled', false);
@@ -505,55 +535,26 @@ async function cmdLogout(context: vscode.ExtensionContext): Promise<void> {
     vscode.window.showInformationMessage('Cogito: ты вышел из аккаунта.');
 }
 
-/** Forgejo browser login, then the local username/password fallback. */
+/** Sign in through the web cabinet and bind the result to the current server. */
 async function startLoginFlow(context: vscode.ExtensionContext): Promise<void> {
+    const loginApi = api;
     try {
-        const response = await forgejoLogin(api);
-        if (response !== null) {
-            if (!response) return;
-            await context.secrets.store(SECRET_KEY, response.access_token);
-            apiToken = response.access_token;
-            api.setToken(response.access_token);
-            const existing = await readEgoConfig();
-            if (existing) await writeEgoConfig({ ...existing, token: '', student_id: response.user_id, student_username: response.username, role: response.role });
-            await applyLoggedInState();
-            vscode.window.showInformationMessage(`Cogito: ты вошёл как ${response.username} (${response.role})`);
-            return;
-        }
-    } catch (error) {
-        vscode.window.showErrorMessage(`Cogito: не удалось войти — ${(error as Error).message}`);
-        return;
-    }
-    const username = await vscode.window.showInputBox({
-        prompt: 'Логин',
-        placeHolder: 'Введи свой логин',
-    });
-    if (!username) return;
-
-    const password = await vscode.window.showInputBox({
-        prompt: 'Пароль',
-        password: true,
-        placeHolder: 'Введи свой пароль',
-    });
-    if (!password) return;
-
-    // Registration always creates a student — the server ignores any client-
-    // supplied role and self-registration must never escalate to mentor/admin.
-    // Existing users fall back to login below.
-    try {
-        const resp = await api.register(username, password, 'student');
-        await startSession(context, resp.access_token);
+        const response = await browserLogin(loginApi);
+        if (!response) return;
+        await startSession(context, response.access_token, loginApi);
         await vscode.commands.executeCommand('setContext', 'ego.offline', false);
-        vscode.window.showInformationMessage(`Cogito: ты вошёл как ${username} (студент)`);
-    } catch (e) {
-        // Maybe already registered — try login.
-        try {
-            const resp = await api.login(username, password);
-            await startSession(context, resp.access_token);
-            await vscode.commands.executeCommand('setContext', 'ego.offline', false);
-            vscode.window.showInformationMessage(`Cogito: ты вошёл как ${username}`);
-        } catch (e2) {
-            vscode.window.showErrorMessage(`Cogito: не удалось войти — ${(e2 as Error).message}`);
+        const existing = await readEgoConfig();
+        if (existing) await writeEgoConfig({ ...existing, token: '', student_id: response.user_id, student_username: response.username, role: response.role });
+        vscode.window.showInformationMessage(`Cogito: ты вошёл как ${response.username} (${response.role})`);
+    } catch (error) {
+        if (error instanceof EgoDiscoveryError ||
+            (error instanceof EgoApiError && error.path === '/auth/providers' && error.status === 401)) {
+            let origin = 'адрес сервера';
+            try { origin = new URL(loginApi.baseUrl).origin; } catch { /* The entered URL was invalid. */ }
+            const action = await vscode.window.showErrorMessage(`Cogito · ${origin}. ${error.message}`, 'Указать адрес сервера');
+            if (action) await vscode.commands.executeCommand('ego.setServer');
+        } else {
+            vscode.window.showErrorMessage(`Cogito: не удалось войти — ${(error as Error).message}`);
         }
     }
 }
@@ -592,12 +593,12 @@ async function cmdSetupPython(): Promise<void> {
 
 /** Dependencies of the update check: server URL, version and workspace mode. */
 function updateDeps(context: vscode.ExtensionContext): UpdateCheckDeps {
+    const updateApi = api;
     return {
         context,
         currentVersion: currentExtensionVersion(context),
-        serverUrl: vscode.workspace
-            .getConfiguration('ego')
-            .get<string>('serverUrl', 'http://localhost:8000'),
+        serverUrl: updateApi.baseUrl,
+        discovery: () => updateApi.getDiscovery(),
         mode: async () => (await readEgoConfig())?.mode,
     };
 }

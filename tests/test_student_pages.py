@@ -76,7 +76,9 @@ def test_student_assets_are_available(client, name):
 
 def test_student_shell_is_self_contained_and_has_course_sidebar(client):
     html = client.get("/student").text
-    assert 'href="/static/student.css"' in html
+    stylesheet = re.search(r'href="(/static/student\.css\?v=[0-9a-f]{12})"', html)
+    assert stylesheet is not None
+    assert client.get(stylesheet.group(1)).status_code == 200
     assert html.index("student-logic.js") < html.index("student-markdown.js") < html.index("student.js")
     assert 'id="course-sidebar"' in html and 'id="sidebar-catalog"' in html
     assert "VS Code" in html

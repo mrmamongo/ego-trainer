@@ -147,6 +147,20 @@ CREATE TABLE IF NOT EXISTS oauth_flows (
   expires_at    INTEGER NOT NULL
 );
 
+-- Short-lived, browser-bound PKCE handoff to the Cogito editor extension.
+CREATE TABLE IF NOT EXISTS editor_login_flows (
+  state_hash    TEXT PRIMARY KEY,
+  challenge     TEXT NOT NULL,
+  callback_uri  TEXT NOT NULL,
+  browser_hash  TEXT,
+  ticket_hash   TEXT,
+  phase         TEXT NOT NULL DEFAULT 'pending' CHECK (phase IN ('pending', 'browser', 'ready')),
+  user_id       TEXT REFERENCES students(id) ON DELETE CASCADE,
+  expires_at    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_editor_login_expires ON editor_login_flows(expires_at);
+
 CREATE TABLE IF NOT EXISTS mentor_grants (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   actor_id      TEXT NOT NULL,

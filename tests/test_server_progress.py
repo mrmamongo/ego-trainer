@@ -1,9 +1,10 @@
-"""Tests for ego_server progress router — POST /progress/push, GET /progress/<id>."""
+"""Tests for persisted checks, student progress, and daily activity."""
 
 from __future__ import annotations
 
 import importlib
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -206,6 +207,75 @@ def test_push_truncates_long_log(client, temp_db):
     row = conn.execute("SELECT log FROM runs").fetchone()
     conn.close()
     assert len(row[0]) <= 8192
+
+
+# === GET /progress/me/activity ===
+
+
+def test_get_my_activity_counts_only_my_recent_checks(client, temp_db, monkeypatch):
+    import sqlite3
+
+    from ego_server.routers import progress
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(progress, "datetime", FrozenDatetime)
+    path = "/progress/me/activity"
+    assert client.get(path).status_code == 401
+    token, student_id = _register_and_login(client)
+    headers = _auth_headers(token)
+    _, other_id = _register_and_login(client, username="bob")
+    assert client.get(path, headers=headers).json()["days"] == []
+
+    checks = [
+        (student_id, "passed", "2025-01-01T23:59:59+00:00"),
+        (student_id, "failed", "2025-01-02T00:00:00+00:00"),
+        (student_id, "passed", "2025-01-02T00:00:01+00:00"),
+        (student_id, "timeout", "2026-01-01T00:00:00+00:00"),
+        (student_id, "error", "2026-01-02T00:00:00+00:00"),
+        (other_id, "passed", "2025-01-02T00:00:01+00:00"),
+    ]
+    conn = sqlite3.connect(temp_db)
+    try:
+        conn.executemany(
+            """INSERT INTO runs (id, student_id, task_id, version, solution_hash, status, log, created_at)
+               VALUES (?, ?, 'F1', '1.0.0', 'same-code', ?, 'private log', ?)""",
+            [(str(index), *check) for index, check in enumerate(checks)],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    body = {
+        "task_id": "F1",
+        "version": "1.0.0",
+        "solution_hash": "same-code",
+        "status": "passed",
+        "log": "all checks passed",
+    }
+    for _ in range(2):
+        push = client.post("/progress/push", json=body, headers=headers)
+        assert push.status_code == 200, push.text
+
+    progress_rows = client.get("/progress/me", headers=headers).json()
+    assert [(row["task_id"], row["status"], row["attempts"]) for row in progress_rows] == [
+        ("F1", "passed", 2)
+    ]
+
+    response = client.get(path, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {
+        "start_date": "2025-01-02",
+        "end_date": "2026-01-01",
+        "days": [
+            {"date": "2025-01-02", "checks": 2},
+            {"date": "2026-01-01", "checks": 3},
+        ],
+    }
 
 
 # === GET /progress/<student_id> ===

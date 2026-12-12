@@ -1,4 +1,5 @@
 import type { AIAccount, AISession, AISubmission } from './aiTypes';
+import { fetchEgoDiscovery, type EgoDiscovery } from './discovery';
 /** API client for ego-server (FastAPI).
  *
  * All HTTP calls go through this module. Token is stored in VSCode
@@ -122,25 +123,69 @@ export interface AuthResponse {
     user_id: string;
 }
 
-export interface AuthProviders { forgejo: boolean; local: boolean }
-export interface ForgejoFlow { state: string; authorization_url: string; expires_in: number }
+export interface AuthProviders { forgejo: boolean; local: boolean; registration?: boolean }
+export interface BrowserLoginFlow { state: string; authorization_url: string; expires_in: number }
+
+const PUBLIC_AUTH_PATHS = new Set([
+    '/auth/providers', '/auth/login', '/auth/register', '/auth/forgejo/start', '/auth/forgejo/exchange',
+    '/auth/editor/start', '/auth/editor/exchange',
+]);
+
+const AUTH_UNAUTHORIZED: Record<string, string> = {
+    '/auth/providers': 'Сервер отклонил запрос способов входа. Проверь адрес в «Cogito: Указать адрес сервера».',
+    '/auth/login': 'Неверный логин или пароль.',
+    '/auth/register': 'Сервер отклонил регистрацию. Проверь адрес и доступность регистрации.',
+    '/auth/forgejo/start': 'Сервер отклонил начало входа через Forgejo. Проверь адрес Cogito.',
+    '/auth/forgejo/exchange': 'Forgejo не подтвердил вход. Начни вход заново.',
+    '/auth/editor/exchange': 'Сервер не подтвердил вход из браузера. Начни вход заново.',
+};
+
+export interface VibeAccess {
+    enabled: boolean;
+    granted: boolean;
+    base_url: string | null;
+    models: string[];
+    token_limit: number | null;
+    tokens_used: number | null;
+    window_hours: number | null;
+}
 
 export class EgoApi {
     private serverUrl: string;
     private token: string | undefined;
+    private discoveryRequest?: Promise<EgoDiscovery | null>;
 
-    constructor(serverUrl: string, token?: string) {
-        this.serverUrl = serverUrl.replace(/\/$/, '');
+    constructor(serverUrl: string, token?: string, private readonly discover = false) {
+        this.serverUrl = serverUrl.trim().replace(/\/+$/, '');
         this.token = token;
+    }
+
+    static forBootstrap(serverUrl: string, token?: string): EgoApi {
+        return new EgoApi(serverUrl, token, true);
+    }
+
+    async getDiscovery(): Promise<EgoDiscovery | null> {
+        if (!this.discover) return null;
+        const request = this.discoveryRequest ??= fetchEgoDiscovery(this.serverUrl);
+        try {
+            return await request;
+        } catch (error) {
+            if (this.discoveryRequest === request) this.discoveryRequest = undefined;
+            throw error;
+        }
     }
 
     setToken(token: string | undefined): void {
         this.token = token;
     }
 
-    private headers(): Record<string, string> {
+    get baseUrl(): string {
+        return this.serverUrl;
+    }
+
+    private headers(path: string): Record<string, string> {
         const h: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (this.token) {
+        if (this.token && !PUBLIC_AUTH_PATHS.has(path)) {
             h['Authorization'] = `Bearer ${this.token}`;
         }
         return h;
@@ -149,26 +194,47 @@ export class EgoApi {
     private async request<T>(
         method: string,
         path: string,
-        body?: unknown
+        body?: unknown,
+        signal?: AbortSignal,
     ): Promise<T> {
-        const url = `${this.serverUrl}${path}`;
+        const discovery = await this.getDiscovery();
+        const url = path === '/auth/providers' && discovery
+            ? discovery.auth_providers
+            : `${discovery?.api ?? this.serverUrl}${path}`;
+        const vibe = path.startsWith('/vibe/');
+        const timeout = vibe || path === '/ai/me' ? 10000 : path.startsWith('/ai/') ? 250000 : path.startsWith('/auth/') ? 15000 : undefined;
+        const deadline = timeout === undefined ? undefined : AbortSignal.timeout(timeout);
         const resp = await fetch(url, {
             method,
-            headers: this.headers(),
+            headers: this.headers(path),
             body: body ? JSON.stringify(body) : undefined,
-            signal: path === '/ai/me' ? AbortSignal.timeout(10000) : path.startsWith('/ai/') ? AbortSignal.timeout(250000) : path.startsWith('/auth/') ? AbortSignal.timeout(15000) : undefined,
+            signal: signal && deadline ? AbortSignal.any([signal, deadline]) : signal || deadline,
+            ...(vibe || discovery || path.startsWith('/auth/editor/') ? { redirect: 'error' as const } : {}),
+            ...(vibe ? { cache: 'no-store' as const } : {}),
         });
 
         if (!resp.ok) {
             const data = await resp.json().catch(() => ({ detail: '' })) as { detail?: string };
             const message = resp.status === 401
-                ? 'Нужно войти: выполни «Cogito: Войти».'
+                ? AUTH_UNAUTHORIZED[path] ?? 'Нужно войти: выполни «Cogito: Войти».'
                 : resp.status === 403
                   ? data.detail || 'Недостаточно прав для этого действия.'
                   : data.detail || (resp.status === 404 ? 'Не найдено' : `HTTP ${resp.status}`);
             throw new EgoApiError(message, resp.status, path);
         }
         return resp.json() as Promise<T>;
+    }
+
+    getVibeAccess(signal?: AbortSignal): Promise<VibeAccess> {
+        return this.request('GET', '/vibe/access', undefined, signal);
+    }
+
+    async getVibeKey(signal?: AbortSignal): Promise<string> {
+        const response = await this.request<{ api_key: string }>('POST', '/vibe/key', undefined, signal);
+        if (typeof response.api_key !== 'string' || !/^sk-bf-[\w-]+$/.test(response.api_key)) {
+            throw new Error('Bifrost не вернул действующий ключ.');
+        }
+        return response.api_key;
     }
 
     // === Auth ===
@@ -183,8 +249,8 @@ export class EgoApi {
         }
     }
 
-    async startForgejo(code_challenge: string, callback_uri: string): Promise<ForgejoFlow> {
-        const flow = await this.request<ForgejoFlow>('POST', '/auth/forgejo/start', { code_challenge, client: 'vscode', callback_uri });
+    async startForgejo(code_challenge: string, callback_uri: string): Promise<BrowserLoginFlow> {
+        const flow = await this.request<BrowserLoginFlow>('POST', '/auth/forgejo/start', { code_challenge, client: 'vscode', callback_uri });
         if (new URL(flow.authorization_url).origin !== new URL(this.serverUrl).origin) {
             throw new Error('Адрес входа не совпадает с адресом сервера Cogito. Проверь EGO_PUBLIC_URL.');
         }
@@ -193,6 +259,20 @@ export class EgoApi {
 
     async exchangeForgejo(state: string, code_verifier: string, ticket: string): Promise<AuthResponse | { pending: true }> {
         return this.request('POST', '/auth/forgejo/exchange', { state, code_verifier, ticket });
+    }
+
+    async startEditorLogin(code_challenge: string, callback_uri: string): Promise<BrowserLoginFlow> {
+        const flow = await this.request<BrowserLoginFlow>('POST', '/auth/editor/start', { code_challenge, callback_uri });
+        const base = new URL(this.serverUrl);
+        const address = new URL(flow.authorization_url, base);
+        if (address.origin !== base.origin || address.username || address.password || address.hash) {
+            throw new Error('Адрес входа не совпадает с адресом сервера Cogito. Проверь EGO_PUBLIC_URL.');
+        }
+        return { ...flow, authorization_url: address.href };
+    }
+
+    async exchangeEditorLogin(state: string, code_verifier: string, ticket: string): Promise<AuthResponse | { pending: true }> {
+        return this.request('POST', '/auth/editor/exchange', { state, code_verifier, ticket });
     }
 
     async register(username: string, password: string, role: string = 'student'): Promise<AuthResponse> {

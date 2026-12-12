@@ -6,10 +6,18 @@
   const markdown = window.StudentMarkdown;
   const root = $('view-content');
   const authScreen = $('auth-screen');
+  const editorScreen = $('editor-login-screen');
+  const editorApprove = $('editor-login-approve');
+  const editorReturn = $('editor-login-return');
   const dashboard = $('dashboard');
   const authForm = $('auth-form');
   const authError = $('auth-error');
-  const validViews = ['today', 'course', 'theory', 'vscode'];
+  const loginProof = /^[A-Za-z0-9_-]{43}$/;
+  const editorStates = /^\/student\/?$/.test(location.pathname)
+    ? new URLSearchParams(location.search).getAll('editor_login') : [];
+  const isEditorLogin = editorStates.length > 0;
+  const editorLoginState = editorStates.length === 1 && loginProof.test(editorStates[0]) ? editorStates[0] : null;
+  const validViews = ['today', 'course', 'theory', 'vscode', 'vibe'];
   const state = {
     token: localStorage.getItem('ego_student_token'), user: null, providers: null,
     tasks: [], progress: [], understanding: [], evidenceByTask: new Map(),
@@ -17,6 +25,7 @@
     projects: [], projectById: new Map(),
     breakdowns: new Map(), breakdownPending: new Set(),
     extension: null, registering: false, epoch: 0, taskEpoch: 0,
+    catalogLoaded: false, catalogLoading: false, vibe: null,
     sidebarCollapsed: localStorage.getItem('ego_student_sidebar_collapsed') === 'true',
     course: { query: '', openOnly: false, defenseOnly: false }, theoryQuery: '',
   };
@@ -24,6 +33,7 @@
   let popup = null;
   let channel = null;
   let toastTimer = null;
+  let editorCompletion = null;
 
   class ApiError extends Error {
     constructor(message, status) { super(message); this.status = status; }
@@ -59,6 +69,7 @@
     const response = await fetch(path, {
       method: options.method || 'GET', headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      signal: options.signal, cache: options.cache,
     });
     const data = await response.json().catch(() => null);
     if (!response.ok) throw new ApiError(data?.detail || `Ошибка сервера: ${response.status}`, response.status);
@@ -73,6 +84,8 @@
   }
 
   function showAuth(error = '') {
+    leaveVibe();
+    editorScreen.classList.add('hidden');
     dashboard.classList.add('hidden');
     setSidebarOpen(false);
     $('sidebar-toggle').classList.add('hidden');
@@ -80,7 +93,7 @@
     authScreen.classList.remove('hidden');
     authError.textContent = error;
     authError.classList.toggle('hidden', !error);
-    document.title = 'Вход — Cogito';
+    document.title = isEditorLogin ? 'Вход в VS Code — Cogito' : 'Вход — Cogito';
   }
 
   function showCabinet() {
@@ -93,8 +106,9 @@
 
   function setMode(registering) {
     state.registering = registering = Boolean(registering && state.providers?.local && state.providers?.registration);
-    $('auth-title').textContent = registering ? 'Создай свой аккаунт' : 'Рад тебя видеть!';
-    $('auth-description').textContent = registering
+    $('auth-title').textContent = registering ? 'Создай свой аккаунт'
+      : isEditorLogin ? 'Войти в Cogito для VS Code' : 'Рад тебя видеть!';
+    $('auth-description').textContent = isEditorLogin ? 'После входа подтверди подключение редактора.' : registering
       ? 'Сохраняй прогресс и возвращайся к курсу с любого устройства.'
       : 'Войди, чтобы продолжить с того места, где остановился.';
     $('auth-submit').textContent = registering ? 'Создать аккаунт →' : 'Войти →';
@@ -104,6 +118,96 @@
     authForm.elements.username.minLength = registering ? 3 : 1;
     authError.classList.add('hidden');
   }
+
+  function editorLoginError(message = '') {
+    const error = $('editor-login-error');
+    error.textContent = message;
+    error.classList.toggle('hidden', !message);
+  }
+
+  function clearEditorLogin() {
+    editorCompletion?.abort();
+    editorCompletion = null;
+    editorReturn.removeAttribute('href');
+    editorReturn.classList.add('hidden');
+    editorApprove.disabled = false;
+    $('editor-login-status').textContent = '';
+    editorLoginError();
+  }
+
+  function showEditorLogin() {
+    authScreen.classList.add('hidden');
+    dashboard.classList.add('hidden');
+    editorScreen.classList.remove('hidden');
+    $('sidebar-toggle').classList.add('hidden');
+    $('user-actions').classList.toggle('hidden', !state.user);
+    $('user-name').textContent = state.user?.username || '';
+    const logout = $('logout');
+    logout.textContent = logout.title = 'Сменить аккаунт';
+    logout.setAttribute('aria-label', 'Сменить аккаунт');
+    document.title = 'Подключение VS Code — Cogito';
+    editorApprove.classList.toggle('hidden', !editorLoginState);
+    if (editorLoginState) {
+      editorApprove.textContent = `Подключить VS Code как ${state.user.username}`;
+    } else {
+      editorLoginError('Ссылка входа недействительна. Начни вход заново в VS Code.');
+    }
+    $('editor-login-title').focus({ preventScroll: true });
+  }
+
+  function editorCallbackUrl(value) {
+    if (typeof value !== 'string') return null;
+    let url;
+    try { url = new URL(value); } catch { return null; }
+    if (!['vscode:', 'vscode-insiders:'].includes(url.protocol) || url.host !== 'ego-trainer.ego-trainer'
+      || url.username || url.password || url.hash || url.pathname !== '/auth/forgejo/callback') return null;
+    const params = url.searchParams;
+    const windowIds = params.getAll('windowId');
+    if (params.getAll('state').length !== 1 || params.get('state') !== editorLoginState
+      || params.getAll('ticket').length !== 1 || !loginProof.test(params.get('ticket') || '')
+      || windowIds.length > 1 || (windowIds.length && !/^[1-9][0-9]{0,9}$/.test(windowIds[0]))) return null;
+    for (const name of params.keys()) if (!['state', 'ticket', 'windowId'].includes(name)) return null;
+    return url.href;
+  }
+
+  editorApprove.addEventListener('click', async () => {
+    if (!editorLoginState || !state.user || editorCompletion || editorReturn.hasAttribute('href')) return;
+    const completion = new AbortController();
+    editorCompletion = completion;
+    const status = $('editor-login-status');
+    editorApprove.disabled = true;
+    editorLoginError();
+    status.textContent = 'Подключаю редактор…';
+    try {
+      const result = await request('/auth/editor/complete', {
+        method: 'POST', body: { state: editorLoginState }, signal: completion.signal, cache: 'no-store',
+      });
+      if (editorCompletion !== completion) return;
+      const callback = editorCallbackUrl(result?.callback_url);
+      if (!callback) {
+        status.textContent = '';
+        editorLoginError('Не удалось проверить ссылку возврата. Начни вход заново в VS Code.');
+        return;
+      }
+      editorReturn.href = callback;
+      editorReturn.classList.remove('hidden');
+      editorApprove.classList.add('hidden');
+      status.textContent = 'Вход подтверждён. Открой исходное окно редактора.';
+      editorReturn.focus({ preventScroll: true });
+    } catch (error) {
+      if (editorCompletion !== completion) return;
+      status.textContent = '';
+      if (error.status === 401) expireStudentSession();
+      else if ([400, 403, 404, 409, 410].includes(error.status)) {
+        editorLoginError('Эта ссылка входа больше не действует. Начни вход заново в VS Code.');
+      } else editorLoginError('Не удалось подключить VS Code. Попробуй ещё раз.');
+    } finally {
+      if (editorCompletion === completion) {
+        editorCompletion = null;
+        editorApprove.disabled = false;
+      }
+    }
+  });
 
   function progressFor(task) {
     return state.progress.find((row) => row.task_id === task.id && row.version === task.version) || null;
@@ -197,6 +301,7 @@
   }
 
   function viewUrl(view, lessonId = '') {
+    if (view === 'today') return '/student';
     const params = new URLSearchParams({ view });
     if (lessonId) params.set('lesson', lessonId);
     return `/student?${params}`;
@@ -248,6 +353,7 @@
   }
 
   function navigate(url, { replace = false, focus = true } = {}) {
+    leaveVibe();
     setSidebarOpen(false);
     if (replace) history.replaceState({}, '', url);
     else history.pushState({}, '', url);
@@ -295,125 +401,195 @@
     return track;
   }
 
-  function renderToday() {
-    document.title = 'Сегодня — Cogito';
-    const fragment = document.createDocumentFragment();
-    const name = state.user?.username || 'друг';
-    fragment.append(heading('Твой курс на сегодня', `Привет, ${name}!`, 'Вот где ты остановился. Можно продолжить в VS Code или спокойно почитать здесь.', 'page-heading today-heading'));
+  const activityDayMs = 86_400_000;
+  const activityDate = new Intl.DateTimeFormat('ru', { dateStyle: 'long', timeZone: 'UTC' });
+  const activityMonth = new Intl.DateTimeFormat('ru', { month: 'short', timeZone: 'UTC' });
+  const activityNumber = new Intl.NumberFormat('ru');
+  const activityLevels = [
+    { min: 0, label: '0' }, { min: 1, label: '1–2' }, { min: 3, label: '3–5' },
+    { min: 6, label: '6–9' }, { min: 10, label: '10+' },
+  ];
+  const weekdayLabels = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
 
-    const grid = h('section', 'today-grid');
+  function checkCount(count) {
+    return `${activityNumber.format(count)} ${plural(count, 'проверка', 'проверки', 'проверок')}`;
+  }
+
+  function renderActivityCalendar(content, data) {
+    const start = new Date(`${data.start_date}T00:00:00Z`);
+    const end = new Date(`${data.end_date}T00:00:00Z`);
+    const dayCount = (end - start) / activityDayMs + 1;
+    if (dayCount !== 365) throw new Error('Некорректный диапазон активности');
+    const checksByDate = new Map(data.days.map(({ date, checks }) => [date, checks]));
+    const total = data.days.reduce((sum, day) => sum + day.checks, 0);
+    const startRow = (start.getUTCDay() + 6) % 7;
+    const weekCount = Math.ceil((startRow + dayCount) / 7);
+
+    const facts = h('div', 'activity-facts');
+    append(facts, h('p', 'activity-range', `${activityDate.format(start)} — ${activityDate.format(end)} · UTC`),
+      h('p', 'activity-total', total ? `${checkCount(total)} за 365 дней` : 'За этот период проверок пока нет.'));
+    const calendar = h('div', 'activity-calendar');
+    calendar.setAttribute('role', 'group');
+    calendar.setAttribute('aria-label', 'Календарь проверок');
+    const weekdays = h('div', 'activity-weekdays');
+    weekdays.setAttribute('aria-hidden', 'true');
+    for (const label of weekdayLabels) weekdays.append(h('span', '', label));
+    const scroller = h('div', 'activity-scroll');
+    const grid = h('div', 'activity-grid');
+    grid.style.setProperty('--activity-weeks', weekCount);
+    scroller.append(grid);
+    append(calendar, weekdays, scroller);
+
+    const detail = h('p', 'activity-detail');
+    detail.setAttribute('role', 'status');
+    const buttons = [];
+    let selected = dayCount - 1;
+    const describe = (index) => { detail.textContent = buttons[index].getAttribute('aria-label'); };
+    const select = (index) => {
+      buttons[selected].tabIndex = -1;
+      buttons[selected].setAttribute('aria-pressed', 'false');
+      selected = index;
+      buttons[selected].tabIndex = 0;
+      buttons[selected].setAttribute('aria-pressed', 'true');
+      describe(selected);
+    };
+
+    for (let index = 0; index < dayCount; index++) {
+      const date = new Date(start.getTime() + index * activityDayMs);
+      const iso = date.toISOString().slice(0, 10);
+      const checks = checksByDate.get(iso) || 0;
+      const column = Math.floor((startRow + index) / 7) + 1;
+      if (date.getUTCDate() === 1) {
+        const month = h('span', 'activity-month', activityMonth.format(date));
+        month.style.gridColumn = column;
+        if (column > weekCount - 2) month.classList.add('activity-month-end');
+        grid.append(month);
+      }
+
+      const day = h('button', 'activity-day');
+      day.type = 'button';
+      day.tabIndex = -1;
+      day.setAttribute('aria-label', `${activityDate.format(date)} · ${checkCount(checks)}`);
+      day.setAttribute('aria-pressed', 'false');
+      day.dataset.date = iso;
+      day.dataset.level = activityLevels.findLastIndex(({ min }) => checks >= min);
+      day.style.gridColumn = column;
+      day.style.gridRow = (startRow + index) % 7 + 2;
+      day.addEventListener('focus', () => select(index));
+      day.addEventListener('click', () => select(index));
+      day.addEventListener('pointerenter', (event) => {
+        if (event.pointerType === 'mouse') describe(index);
+      });
+      buttons.push(day);
+      grid.append(day);
+    }
+    grid.addEventListener('pointerleave', () => describe(selected));
+    grid.addEventListener('keydown', (event) => {
+      const offset = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: -7, ArrowRight: 7 }[event.key];
+      const index = event.key === 'Home' ? 0 : event.key === 'End' ? dayCount - 1 : selected + offset;
+      if (!Number.isInteger(index)) return;
+      event.preventDefault();
+      buttons[Math.max(0, Math.min(dayCount - 1, index))].focus();
+    });
+    select(selected);
+
+    const legend = h('ul', 'activity-legend');
+    legend.setAttribute('aria-label', 'Количество проверок за день');
+    for (const [level, { label }] of activityLevels.entries()) {
+      const key = h('li');
+      const swatch = h('span', 'activity-swatch');
+      swatch.dataset.level = level;
+      swatch.setAttribute('aria-hidden', 'true');
+      append(key, swatch, h('span', '', label));
+      legend.append(key);
+    }
+    const footer = append(h('div', 'activity-footer'), detail, legend);
+    content.replaceChildren(facts, calendar, footer);
+    scroller.scrollLeft = scroller.scrollWidth;
+  }
+
+  async function loadActivity(content) {
+    const epoch = state.epoch;
+    const busy = h('p', 'activity-message', 'Загружаю активность…');
+    busy.setAttribute('role', 'status');
+    content.replaceChildren(busy);
+    try {
+      const data = await request('/progress/me/activity', { cache: 'no-store' });
+      if (epoch === state.epoch && content.isConnected) renderActivityCalendar(content, data);
+    } catch (error) {
+      if (epoch !== state.epoch || !content.isConnected) return;
+      if (error.status === 401) { expireStudentSession(); return; }
+      const message = h('p', 'activity-message', 'Не удалось загрузить активность.');
+      message.setAttribute('role', 'status');
+      const retry = h('button', 'button button-small button-soft', 'Повторить загрузку');
+      retry.type = 'button';
+      retry.addEventListener('click', () => void loadActivity(content));
+      content.replaceChildren(message, retry);
+    }
+  }
+
+  function renderToday() {
+    document.title = 'Мой прогресс — Cogito';
+    const fragment = document.createDocumentFragment();
+    const title = h('header', 'today-heading');
+    title.append(h('h1', '', 'Мой прогресс'));
+    fragment.append(title);
+
+    const grid = h('div', 'today-grid');
     const next = L.pickNextTask(state.tasks, stateOf);
-    const nextCard = h('article', 'next-card card');
+    const nextCard = h('section', 'next-card card');
     if (next) {
       const nextState = stateOf(next);
-      const top = h('div');
-      append(top, h('p', 'eyebrow', nextState === 'defense' ? 'Остался последний шаг' : 'Следующий шаг'), statusBadge(nextState));
+      const top = h('div', 'next-top');
+      append(top, h('p', 'eyebrow', 'Следующее задание'), statusBadge(nextState));
       const copy = h('div');
-      copy.append(h('h2', '', `Продолжить: ${next.title || next.id}`));
-      copy.append(h('p', 'next-meta', [next.project_name, next.folder_name, next.id].filter(Boolean).join(' · ')));
+      append(copy, h('h2', '', next.title || next.id),
+        h('p', 'next-meta', [next.project_name, next.folder_name, next.id].filter(Boolean).join(' · ')));
       const actions = h('div', 'next-actions');
-      const open = h('a', 'button button-primary', nextState === 'defense' ? 'Защитить в VS Code ↗' : 'Открыть в VS Code ↗');
-      open.href = vscodeUrl(next.id);
-      const read = h('a', 'button button-secondary', 'Читать условие здесь');
+      const read = h('a', 'button button-primary', 'Читать условие');
       read.href = taskUrl(next.id);
       read.dataset.taskLink = next.id;
-      append(actions, open, read);
+      const open = h('a', 'button button-secondary', nextState === 'defense' ? 'Защитить в VS Code ↗' : 'Открыть в VS Code ↗');
+      open.href = vscodeUrl(next.id);
+      append(actions, read, open);
       append(nextCard, top, copy, actions);
-    } else if (state.tasks.length) {
-      append(nextCard, h('p', 'eyebrow', 'Курс пройден'), h('h2', '', 'Все задачи решены. Отличная работа!'), h('p', 'next-meta', 'Можно вернуться к теории или повторить любую задачу.'));
-      const actions = h('div', 'next-actions');
-      const course = h('a', 'button button-primary', 'Открыть курс');
-      course.href = viewUrl('course'); course.dataset.nav = 'course';
-      actions.append(course); nextCard.append(actions);
     } else {
-      append(nextCard, h('p', 'eyebrow', 'Скоро начнём'), h('h2', '', 'Задачи появятся здесь'), h('p', 'next-meta', 'Пока можно установить расширение и подготовить VS Code.'));
+      nextCard.append(h('h2', '', state.tasks.length ? 'Все задачи зачтены' : 'Задания пока не добавлены'));
     }
 
-    const passed = state.tasks.filter((task) => stateOf(task) === 'passed').length;
+    const projects = groupCatalog().projects;
+    const passed = projects.reduce((sum, project) => sum + project.passed, 0);
     const total = state.tasks.length;
-    const overall = h('article', 'overall-card card');
-    const overallTop = h('div');
-    append(overallTop, h('p', 'eyebrow', 'Общий прогресс'), h('div', 'overall-number', `${L.percent(passed, total)}%`), h('p', 'overall-caption', total ? `${passed} ${plural(passed, 'задача решена', 'задачи решены', 'задач решено')} из ${total}` : 'Задач пока нет'));
-    const overallBottom = h('div');
-    overallBottom.append(progressBar(passed, total, 'Общий прогресс по курсу'));
-    const foot = h('div', 'overall-foot');
-    append(foot, h('span', '', `Решено: ${passed}`), h('span', '', `Осталось: ${Math.max(0, total - passed)}`));
-    overallBottom.append(foot);
-    append(overall, overallTop, overallBottom);
+    const overall = h('section', 'overall-card card');
+    append(overall, h('h2', '', 'Общий прогресс'), h('p', 'overall-number', `${passed} из ${total}`),
+      h('p', 'overall-caption', 'Зачтено задач'), progressBar(passed, total, 'Доля зачтённых задач'));
     append(grid, nextCard, overall);
     fragment.append(grid);
 
-    const defenseTasks = state.tasks.filter((task) => stateOf(task) === 'defense');
-    if (defenseTasks.length) {
-      const panel = h('section', 'defense-panel panel');
-      const title = h('div', 'section-title');
-      const copy = h('div');
-      append(copy, h('h2', '', 'Ждут защиты понимания'), h('p', '', 'Тесты уже пройдены. Осталось объяснить своё решение в VS Code.'));
-      title.append(copy); panel.append(title);
-      const list = h('div', 'defense-list');
-      for (const task of defenseTasks) {
-        const item = h('div', 'defense-item');
-        const info = h('div');
-        const titleLink = h('a', 'item-title', task.title || task.id);
-        titleLink.href = taskUrl(task.id); titleLink.dataset.taskLink = task.id;
-        info.append(titleLink, h('p', '', task.id));
-        const action = h('a', 'button button-small button-soft', 'Защитить в VS Code ↗');
-        action.href = vscodeUrl(task.id);
-        append(item, statusIcon('defense'), info, action);
-        list.append(item);
-      }
-      panel.append(list); fragment.append(panel);
-    }
+    const activity = h('section', 'activity-panel panel');
+    const activityContent = h('div');
+    append(activity, h('h2', '', 'Активность'), activityContent);
+    fragment.append(activity);
 
-    const lower = h('div', 'today-lower');
-    const progressPanel = h('section', 'panel');
-    const progressTitle = h('div', 'section-title');
-    const progressCopy = h('div');
-    append(progressCopy, h('h2', '', 'Прогресс по папкам'), h('p', '', 'Каждая полоса — ещё один пройденный кусочек курса.'));
-    const courseLink = h('a', '', 'Весь курс →');
-    courseLink.href = viewUrl('course'); courseLink.dataset.nav = 'course';
-    append(progressTitle, progressCopy, courseLink); progressPanel.append(progressTitle);
-    const folderList = h('div', 'folder-progress-list progress-scroll');
-    let previousProject = '';
-    for (const project of groupCatalog().projects) {
-      const projectKey = project.key;
-      for (const folder of project.folders) {
-        if (projectKey !== previousProject) {
-          const label = h('div', 'folder-project-label');
-          const unmet = recommendationsFor(project.id);
-          append(label, document.createTextNode(project.name));
-          // Soft hint only: an unmet recommendation never hides the project.
-          if (unmet.length) {
-            const line = readinessLineFor(project);
-            const hint = h('span', 'project-recommendation', ` · ${line}`);
-            if (unmet[0].note) hint.title = unmet[0].note;
-            label.append(hint);
-          }
-          folderList.append(label);
-          previousProject = projectKey;
-        }
-        const row = h('div', 'folder-progress');
-        const head = h('div', 'folder-progress-head');
-        append(head, h('span', '', folder.name), h('strong', '', `${folder.passed}/${folder.total}`));
-        append(row, head, progressBar(folder.passed, folder.total, `${folder.name}: ${folder.passed} из ${folder.total}`));
-        folderList.append(row);
+    const progressPanel = h('section', 'project-progress panel');
+    progressPanel.append(h('h2', '', 'Прогресс по проектам'));
+    if (projects.length) {
+      const list = h('ul', 'project-progress-list');
+      for (const project of projects) {
+        const row = h('li', 'project-progress-row');
+        const head = h('div', 'project-progress-head');
+        append(head, h('h3', '', project.name), h('span', '', `${project.passed} из ${project.total}`));
+        append(row, head, progressBar(project.passed, project.total, `Прогресс по проекту «${project.name}»`));
+        list.append(row);
       }
+      progressPanel.append(list);
+    } else {
+      progressPanel.append(h('p', 'muted', 'Проекты пока не добавлены.'));
     }
-    if (!total) folderList.append(h('p', 'muted', 'Как только появятся задачи, здесь будет виден прогресс.'));
-    progressPanel.append(folderList);
+    fragment.append(progressPanel);
 
-    const extension = h('section', 'extension-teaser card');
-    append(extension, h('div', 'mini-mark', '</>'), h('h2', '', 'Решай в VS Code'), h('p', '', 'Условие, код и автопроверка — в одном окне. Расширение подскажет, что делать дальше.'));
-    const steps = h('ol', 'steps-mini');
-    for (const [index, text] of ['Скачай расширение', 'Установи его в VS Code', 'Войди и открой задачу'].entries()) {
-      const item = h('li'); append(item, h('span', '', index + 1), document.createTextNode(text)); steps.append(item);
-    }
-    const setup = h('a', 'button button-small button-soft', 'Как начать →');
-    setup.href = viewUrl('vscode'); setup.dataset.nav = 'vscode';
-    append(extension, steps, setup);
-    append(lower, progressPanel, extension);
-    fragment.append(lower);
     root.replaceChildren(fragment);
+    void loadActivity(activityContent);
   }
 
   function filteredTasks() {
@@ -679,6 +855,148 @@
     root.replaceChildren(fragment);
   }
 
+  function leaveVibe() {
+    const view = state.vibe;
+    if (!view) return;
+    state.vibe = null;
+    view.controller.abort();
+    if (view.keyField) view.keyField.value = '';
+  }
+
+  function vibeError(error, fallback) {
+    if (error.status === 401) {
+      expireStudentSession();
+      return '';
+    }
+    if (error.status === 403) return 'Доступ к вайбкодингу закрыт. Обратись к наставнику.';
+    if (error.status === 429) return 'Слишком много запросов. Попробуй чуть позже.';
+    if (error.status === 502 || error.status === 503) return 'Шлюз моделей временно недоступен. Попробуй ещё раз позже.';
+    return fallback;
+  }
+
+  async function renderVibe() {
+    leaveVibe();
+    const view = { controller: new AbortController(), keyField: null };
+    state.vibe = view;
+    const options = { signal: view.controller.signal, cache: 'no-store' };
+    document.title = 'Вайбкодинг — Cogito';
+    const page = h('article', 'reader-page vibe-page');
+    page.append(h('h1', '', 'Вайбкодинг'));
+    const status = h('p', 'vibe-caption', 'Проверяю доступ…');
+    status.setAttribute('role', 'status');
+    page.append(status);
+    root.replaceChildren(page);
+
+    let access;
+    try {
+      access = await request('/vibe/access', options);
+    } catch (error) {
+      if (state.vibe !== view) return;
+      if (error.status === 404) {
+        status.textContent = 'Раздел пока недоступен на этом сервере.';
+        return;
+      }
+      status.textContent = vibeError(error, 'Не удалось проверить доступ. Проверь подключение и повтори запрос.');
+      if (state.vibe !== view) return;
+      const retry = h('button', 'button button-secondary', 'Проверить ещё раз');
+      retry.type = 'button';
+      retry.addEventListener('click', () => void renderVibe());
+      page.append(retry);
+      return;
+    }
+    if (state.vibe !== view) return;
+    if (!access?.enabled) {
+      status.textContent = 'Пилот по вайбкодингу пока выключен.';
+      return;
+    }
+    if (!access.granted) {
+      status.textContent = 'Пилот работает по приглашениям. За доступом обратись к наставнику.';
+      return;
+    }
+    status.textContent = 'Подключи доступные модели к своему OpenAI-совместимому клиенту.';
+
+    const usage = h('section', 'vibe-section');
+    const stats = h('dl', 'vibe-stats');
+    const format = new Intl.NumberFormat('ru-RU');
+    for (const [label, value, unit] of [
+      ['Общий лимит', access.token_limit, ' токенов'],
+      ['Израсходовано', access.tokens_used, ' токенов'],
+      ['Период учёта', access.window_hours, ' ч'],
+    ]) {
+      const item = h('div');
+      append(item, h('dt', '', label), h('dd', '', Number.isFinite(value) ? format.format(value) + unit : '—'));
+      stats.append(item);
+    }
+    append(usage, h('h2', '', 'Использование'), stats);
+
+    const connection = h('section', 'vibe-section');
+    const address = h('code', 'vibe-code', access.base_url || 'Адрес пока не настроен');
+    const models = h('ul', 'vibe-models');
+    for (const model of access.models || []) models.append(append(h('li'), h('code', 'vibe-code', model)));
+    const settings = h('dl', 'vibe-settings');
+    append(settings, h('dt', '', 'Base URL'), append(h('dd'), address), h('dt', '', 'Модели'),
+      append(h('dd'), models.childElementCount ? models : h('p', 'vibe-caption', 'Модели пока не настроены.')));
+    append(connection, h('h2', '', 'Настройки клиента'), settings);
+    append(page, usage, connection);
+    if (!access.base_url || !models.childElementCount) return;
+
+    const keySection = h('section', 'vibe-section');
+    const keyButton = h('button', 'button button-primary', access.has_key ? 'Показать API-ключ' : 'Получить API-ключ');
+    keyButton.type = 'button';
+    const keyRow = h('div', 'vibe-key-row hidden');
+    const keyField = h('input', 'vibe-code');
+    keyField.type = 'text';
+    keyField.readOnly = true;
+    keyField.autocomplete = 'off';
+    keyField.spellcheck = false;
+    keyField.setAttribute('aria-label', 'API-ключ');
+    view.keyField = keyField;
+    const copy = h('button', 'button button-secondary', 'Копировать');
+    copy.type = 'button';
+    append(keyRow, keyField, copy);
+    const feedback = h('p', 'vibe-caption');
+    feedback.setAttribute('role', 'status');
+    append(keySection, h('h2', '', 'API-ключ'),
+      h('p', 'vibe-caption', 'В настройках клиента выбери OpenAI-совместимого провайдера. Укажи Base URL целиком, вставь API-ключ и выбери одну из моделей выше.'),
+      keyButton, keyRow, feedback);
+    page.append(keySection);
+
+    keyButton.addEventListener('click', async () => {
+      feedback.textContent = '';
+      if (keyField.value) {
+        keyField.value = '';
+        keyRow.classList.add('hidden');
+        keyButton.textContent = 'Показать API-ключ';
+        return;
+      }
+      keyButton.disabled = true;
+      try {
+        const result = await request('/vibe/key', { ...options, method: 'POST' });
+        if (state.vibe !== view) return;
+        if (typeof result?.api_key !== 'string' || !result.api_key) throw new Error('Empty API key');
+        keyField.value = result.api_key;
+        keyRow.classList.remove('hidden');
+        keyButton.textContent = 'Скрыть API-ключ';
+      } catch (error) {
+        if (state.vibe !== view) return;
+        feedback.textContent = vibeError(error, 'Не удалось получить API-ключ. Попробуй ещё раз.');
+      } finally {
+        if (state.vibe === view) keyButton.disabled = false;
+      }
+    });
+    copy.addEventListener('click', async () => {
+      if (!keyField.value) return;
+      try {
+        await navigator.clipboard.writeText(keyField.value);
+        if (state.vibe === view && keyField.value) feedback.textContent = 'API-ключ скопирован.';
+      } catch {
+        if (state.vibe !== view || !keyField.value) return;
+        keyField.select();
+        feedback.textContent = 'Автокопирование недоступно. Скопируй выделенный ключ вручную.';
+      }
+    });
+  }
+
   function isMobileSidebar() {
     return window.matchMedia('(max-width: 760px)').matches;
   }
@@ -872,7 +1190,8 @@
   function renderRoute({ focus = false } = {}) {
     if (!state.user) return;
     let route = readRoute();
-    if (route.view === 'today' || route.view === 'course') {
+    if (route.view !== 'vibe') leaveVibe();
+    if (state.catalogLoaded && route.view === 'course') {
       const next = L.pickNextTask(state.tasks, stateOf) || state.tasks[0];
       if (next) {
         history.replaceState({}, '', taskUrl(next.id));
@@ -884,11 +1203,20 @@
     }
     root.dataset.view = route.view;
     setActiveNav(route);
-    renderSidebar();
-    if (route.view === 'task') void renderTask(route);
+    $('sidebar-search').closest('.sidebar-search').classList.toggle('hidden', !state.catalogLoaded);
+    if (state.catalogLoaded) renderSidebar();
+    if (route.view === 'vibe') {
+      if (!state.vibe) void renderVibe();
+    } else if (!state.catalogLoaded) {
+      document.title = 'Мой курс — Cogito';
+      loading('Собираю твой курс…');
+      void loadDashboard();
+    } else if (route.view === 'today') renderToday();
+    else if (route.view === 'task') void renderTask(route);
     else if (route.view === 'theory') void renderLessonReader(route);
     else if (route.view === 'vscode') renderVSCode();
     else {
+      document.title = 'Мой курс — Cogito';
       const empty = h('div', 'empty-state');
       append(empty, h('h2', '', 'Задачи скоро появятся'), h('p', '', 'Как только преподаватель добавит задания, они появятся в списке слева.'));
       root.replaceChildren(empty);
@@ -900,11 +1228,14 @@
   }
 
   function clearStudentData() {
+    leaveVibe();
+    if (isEditorLogin) clearEditorLogin();
     state.user = null; state.tasks = []; state.progress = []; state.understanding = [];
     state.evidenceByTask = new Map(); state.evidenceAvailable = false; state.account = null;
     state.lessons = []; state.lessonDetails = new Map(); state.taskEpoch++;
     state.projects = []; state.projectById = new Map();
     state.breakdowns = new Map(); state.breakdownPending = new Set();
+    state.catalogLoaded = false; state.catalogLoading = false;
     state.course = { query: '', openOnly: false, defenseOnly: false };
     setSidebarOpen(false);
     $('sidebar-search').value = '';
@@ -913,27 +1244,45 @@
     root.replaceChildren();
   }
 
+  function expireStudentSession() {
+    state.epoch++;
+    state.token = null;
+    localStorage.removeItem('ego_student_token');
+    clearStudentData();
+    showAuth('Сессия закончилась. Войди ещё раз.');
+  }
+
   async function loadDashboard() {
+    if (state.catalogLoading) return;
+    state.catalogLoading = true;
     const epoch = state.epoch;
-    loading('Собираю твой курс…');
-    const [tasks, progress] = await Promise.all([request('/tasks'), request('/progress/me')]);
-    const optional = await Promise.allSettled([
-      request('/progress/me/understanding'), request('/ai/me'), request('/lessons'), request('/projects'),
-    ]);
-    if (epoch !== state.epoch || !state.token) return;
-    state.tasks = Array.isArray(tasks) ? tasks : [];
-    state.progress = Array.isArray(progress) ? progress : [];
-    const [understanding, account, lessons, projects] = optional;
-    state.evidenceAvailable = understanding.status === 'fulfilled' && Array.isArray(understanding.value);
-    state.understanding = state.evidenceAvailable ? understanding.value : [];
-    state.evidenceByTask = L.newestEvidenceByTask(state.understanding);
-    state.account = account.status === 'fulfilled' ? account.value : null;
-    state.lessons = lessons.status === 'fulfilled' && Array.isArray(lessons.value) ? lessons.value : [];
-    // GET /projects: old servers answer 404 — no recommendations, no cards.
-    state.projects = projects.status === 'fulfilled' && Array.isArray(projects.value) ? projects.value : [];
-    state.projectById = L.indexProjects(state.projects);
-    state.breakdowns = new Map();
-    renderRoute();
+    try {
+      const [tasks, progress] = await Promise.all([request('/tasks'), request('/progress/me')]);
+      const optional = await Promise.allSettled([
+        request('/progress/me/understanding'), request('/ai/me'), request('/lessons'), request('/projects'),
+      ]);
+      if (epoch !== state.epoch || !state.token) return;
+      state.tasks = Array.isArray(tasks) ? tasks : [];
+      state.progress = Array.isArray(progress) ? progress : [];
+      const [understanding, account, lessons, projects] = optional;
+      state.evidenceAvailable = understanding.status === 'fulfilled' && Array.isArray(understanding.value);
+      state.understanding = state.evidenceAvailable ? understanding.value : [];
+      state.evidenceByTask = L.newestEvidenceByTask(state.understanding);
+      state.account = account.status === 'fulfilled' ? account.value : null;
+      state.lessons = lessons.status === 'fulfilled' && Array.isArray(lessons.value) ? lessons.value : [];
+      // GET /projects: old servers answer 404 — no recommendations, no cards.
+      state.projects = projects.status === 'fulfilled' && Array.isArray(projects.value) ? projects.value : [];
+      state.projectById = L.indexProjects(state.projects);
+      state.breakdowns = new Map();
+      state.catalogLoaded = true;
+      renderRoute();
+    } catch (error) {
+      if (epoch !== state.epoch) return;
+      if (error.status === 401) expireStudentSession();
+      else if (readRoute().view !== 'vibe') errorState(error, () => renderRoute());
+    } finally {
+      if (epoch === state.epoch) state.catalogLoading = false;
+    }
   }
 
   async function enter(token) {
@@ -945,21 +1294,15 @@
       const user = await request('/auth/me');
       if (epoch !== state.epoch || state.token !== token) return;
       state.user = user;
-      showCabinet();
-      try { await loadDashboard(); }
-      catch (error) {
-        if (epoch !== state.epoch) return;
-        if (error.status === 401) {
-          localStorage.removeItem('ego_student_token'); state.token = null; clearStudentData();
-          showAuth('Сессия закончилась. Войди ещё раз.');
-        } else errorState(error, () => void loadDashboard().catch((failure) => errorState(failure, () => location.reload())));
+      if (isEditorLogin) showEditorLogin();
+      else {
+        showCabinet();
+        renderRoute();
       }
     } catch (error) {
       if (epoch !== state.epoch || state.token !== token) return;
-      if (error.status === 401) {
-        localStorage.removeItem('ego_student_token'); state.token = null;
-        showAuth('Сессия закончилась. Войди ещё раз.');
-      } else showAuth(error.message);
+      if (error.status === 401) expireStudentSession();
+      else showAuth(error.message);
     }
   }
 
@@ -1063,6 +1406,7 @@
   });
 
   document.addEventListener('click', (event) => {
+    if (isEditorLogin) return;
     const taskAnchor = event.target.closest('[data-task-link]');
     if (taskAnchor && isPlainNavigation(event)) {
       event.preventDefault(); navigate(taskUrl(taskAnchor.dataset.taskLink)); return;
@@ -1076,19 +1420,31 @@
       event.preventDefault(); navigate(viewUrl(navAnchor.dataset.nav));
     }
   });
-  window.addEventListener('popstate', () => renderRoute({ focus: true }));
+  window.addEventListener('popstate', () => {
+    if (isEditorLogin) return;
+    leaveVibe();
+    renderRoute({ focus: true });
+  });
+  window.addEventListener('pagehide', leaveVibe);
+  if (isEditorLogin) window.addEventListener('pagehide', clearEditorLogin);
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    if (isEditorLogin) {
+      if (state.user || !editorLoginState) showEditorLogin();
+    } else if (readRoute().view === 'vibe') renderRoute();
+  });
 
-  request('/auth/providers').then((providers) => {
+  if (!isEditorLogin || editorLoginState) request('/auth/providers').then((providers) => {
     state.providers = providers;
     $('forgejo-login').classList.toggle('hidden', !providers.forgejo);
     $('local-fields').classList.toggle('hidden', !providers.local);
     $('auth-switch').classList.toggle('hidden', !providers.local || !providers.registration);
     $('provider-divider').classList.toggle('hidden', !providers.local || !providers.forgejo);
     setMode(false);
-    if (!providers.local && !providers.forgejo) showAuth('Вход пока не настроен. Попробуй заглянуть позже.');
-  }).catch((error) => showAuth(error.message));
+    if (!state.user && !providers.local && !providers.forgejo) showAuth('Вход пока не настроен. Попробуй заглянуть позже.');
+  }).catch((error) => { if (!state.user) showAuth(error.message); });
 
-  fetch('/extension/latest', { headers: { Accept: 'application/json' } })
+  if (!isEditorLogin) fetch('/extension/latest', { headers: { Accept: 'application/json' } })
     .then((response) => response.ok ? response.json() : null)
     .then((release) => {
       if (release && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(release.version || '')) {
@@ -1109,6 +1465,11 @@
 
   applyTheme(document.documentElement.dataset.theme || 'light', { persist: false });
   syncSidebarVisibility();
-  if (state.token) void enter(state.token);
+  if (isEditorLogin) {
+    authScreen.classList.add('editor-login-shell');
+    setMode(false);
+  }
+  if (isEditorLogin && !editorLoginState) showEditorLogin();
+  else if (state.token) void enter(state.token);
   else showAuth();
 })();

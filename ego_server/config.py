@@ -1,10 +1,35 @@
 """Server configuration — env vars with safe development defaults."""
 
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+PositiveTokenLimit = Annotated[int, Field(gt=0, le=2**53 - 1)]
+ExactGatewaySelector = Annotated[str, Field(pattern=r"^[^*?\s]+$")]
+VIBE_INFERENCE_PREFIX = "/vibe/v1"
+
+
+class VibeProvider(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    allowed_models: list[ExactGatewaySelector] = Field(min_length=1)
+    key_ids: list[ExactGatewaySelector] = Field(min_length=1)
+
+
+class VibeSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    instance: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")
+    admin_url: AnyHttpUrl
+    admin_username: str = Field(pattern=r"^[^:\s]+$")
+    admin_password: SecretStr = Field(min_length=1, repr=False)
+    base_url: AnyHttpUrl | None = None
+    providers: dict[ExactGatewaySelector, VibeProvider] = Field(min_length=1)
+    student_limits: dict[str, PositiveTokenLimit]
+    window_hours: int = Field(default=30 * 24, gt=0, le=10 * 365 * 24)
 
 
 class Settings(BaseSettings):
@@ -39,6 +64,7 @@ class Settings(BaseSettings):
     ai_model: str = ""
     ai_api_key: str = Field(default="", repr=False)
     settings_encryption_key: str = Field(default="", repr=False)
+    vibe: VibeSettings | None = Field(default=None, repr=False)
     mcp_enabled: bool = False
     mcp_forgejo_client_id: str = ""
     mcp_forgejo_client_secret: str = Field(default="", repr=False)
@@ -56,10 +82,40 @@ _INSECURE_JWT_SECRETS = {
 }
 
 
+def vibe_base_url(pilot: VibeSettings, public_url: str) -> str:
+    if pilot.base_url is not None:
+        return str(pilot.base_url).rstrip("/")
+
+    from ego_server.forgejo import _base_url
+
+    try:
+        origin = _base_url(public_url)
+    except ValueError as exc:
+        raise RuntimeError(
+            "Set EGO_PUBLIC_URL to the Cogito origin for same-origin Vibe access"
+        ) from exc
+    return f"{origin}{VIBE_INFERENCE_PREFIX}"
+
+
 def validate_runtime_settings(config: Settings) -> None:
     """Reject development-only settings when running in production mode."""
     if not config.local_auth_enabled and not config.forgejo_enabled:
         raise RuntimeError("Enable Forgejo before disabling local authentication")
+    if config.vibe is not None:
+        admin_url, base_url = config.vibe.admin_url, config.vibe.base_url
+        if admin_url.path not in {"", "/"}:
+            raise RuntimeError("EGO_VIBE admin_url must be the Bifrost origin")
+        if any(
+            url.username or url.password or url.query or url.fragment
+            for url in (admin_url, base_url)
+            if url is not None
+        ):
+            raise RuntimeError(
+                "EGO_VIBE URLs must not contain credentials, query strings or fragments"
+            )
+        inference_url = vibe_base_url(config.vibe, config.public_url)
+        if config.environment == "production" and not inference_url.startswith("https://"):
+            raise RuntimeError("The public Vibe URL must use HTTPS in production")
     if config.mcp_enabled:
         if not config.forgejo_enabled:
             raise RuntimeError("MCP requires the existing Forgejo account integration")

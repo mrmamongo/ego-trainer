@@ -14,14 +14,14 @@
   </script>
   <title>Мой курс — Cogito</title>
   <link rel="icon" href="/static/branding/favicon.ico" sizes="any">
-  <link rel="stylesheet" href="/static/student.css">
+  <link rel="stylesheet" href="/static/student.css?v=220a8b37255f">
 </head>
 <body>
   <a class="skip-link" href="#view-content">К содержимому</a>
   <header class="topbar">
     <div class="topbar-inner">
       <button id="sidebar-toggle" class="sidebar-toggle hidden" type="button" aria-controls="course-sidebar" aria-expanded="false"><span aria-hidden="true">☰</span> Задачи</button>
-      <a class="brand" href="/student" data-nav="today" aria-label="Cogito — продолжить курс">
+      <a class="brand" href="/student" data-nav="today" aria-label="Cogito — личный кабинет">
         <img class="brand-mark" src="/static/branding/cogito-mark.png" alt="" width="40" height="40">
         <span class="brand-copy"><strong data-brand-name>Cogito</strong><small>твой курс Python</small></span>
       </a>
@@ -64,6 +64,16 @@
       </form>
     </section>
 
+    <section id="editor-login-screen" class="auth-screen editor-login-shell hidden" aria-labelledby="editor-login-title">
+      <div class="auth-card">
+        <h1 id="editor-login-title" tabindex="-1">Подключение VS Code</h1>
+        <p id="editor-login-status" class="auth-description" role="status"></p>
+        <button id="editor-login-approve" class="button button-primary button-full hidden" type="button"></button>
+        <a id="editor-login-return" class="button button-primary button-full hidden" rel="noreferrer">Открыть VS Code <span aria-hidden="true">↗</span></a>
+        <p id="editor-login-error" class="message message-error hidden" role="alert"></p>
+      </div>
+    </section>
+
     <div id="dashboard" class="dashboard hidden">
       <button id="sidebar-backdrop" class="sidebar-backdrop" type="button" aria-label="Закрыть список задач"></button>
       <aside id="course-sidebar" class="course-sidebar" aria-label="Навигация по курсу">
@@ -71,6 +81,7 @@
           <div><p class="eyebrow">Учебный путь</p><h2>Мой курс</h2></div>
           <button id="sidebar-close" class="sidebar-close" type="button" aria-label="Закрыть список задач">×</button>
         </div>
+        <a class="sidebar-vibe" href="/student?view=vibe" data-nav="vibe">Вайбкодинг <span aria-hidden="true">›</span></a>
         <div class="sidebar-search search-box"><input id="sidebar-search" type="search" placeholder="Найти задачу или теорию" aria-label="Поиск по задачам и теории"></div>
         <div id="sidebar-progress" class="sidebar-progress"></div>
         <nav id="sidebar-catalog" class="sidebar-catalog" aria-label="Задачи и теория"></nav>

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { ForgejoCallbacks, runForgejoFlow, type ForgejoCallback } from '../forgejoFlow';
+import { ForgejoCallbacks, runBrowserLoginFlow, type ForgejoCallback } from '../forgejoFlow';
 
 const auth = { access_token: 'ego-token', token_type: 'bearer', user_id: 'u', username: 'alice', role: 'student' };
 const state = 's'.repeat(43);
@@ -18,9 +18,9 @@ test('Copy in the external-link dialog keeps login pending for a later browser c
     let challenge = '';
     let starts = 0;
     let manualUrl = '';
-    const result = await runForgejoFlow({
-        async startForgejo(proof) { challenge = proof; starts++; return flow; },
-        async exchangeForgejo(returnedState, verifier, returnedTicket) {
+    const result = await runBrowserLoginFlow({
+        async start(proof) { challenge = proof; starts++; return flow; },
+        async exchange(returnedState, verifier, returnedTicket) {
             assert.equal(returnedState, state);
             assert.equal(returnedTicket, ticket);
             assert.equal(createHash('sha256').update(verifier).digest('base64url'), challenge);
@@ -37,13 +37,13 @@ test('VS Code completion keeps window routing and needs both client proofs', asy
     const callbacks = new ForgejoCallbacks();
     let challenge = '';
     let attempts = 0;
-    const result = await runForgejoFlow({
-        async startForgejo(proof, destination) {
+    const result = await runBrowserLoginFlow({
+        async start(proof, destination) {
             challenge = proof;
             assert.equal(destination, callbackUri);
             return flow;
         },
-        async exchangeForgejo(returnedState, verifier, returnedTicket) {
+        async exchange(returnedState, verifier, returnedTicket) {
             attempts++;
             assert.equal(returnedState, state);
             assert.equal(returnedTicket, ticket);
@@ -68,9 +68,9 @@ test('wrong editor, route, state, malformed and ambiguous callbacks cannot excha
     const callbacks = new ForgejoCallbacks();
     let cancelled = false;
     let pauses = 0;
-    const result = await runForgejoFlow({
-        async startForgejo() { return flow; },
-        async exchangeForgejo() { assert.fail('must not exchange'); },
+    const result = await runBrowserLoginFlow({
+        async start() { return flow; },
+        async exchange() { assert.fail('must not exchange'); },
     }, callbackUri, callbacks, async () => {
         for (const invalid of [
             { ...callback, scheme: 'vscode-insiders' },
@@ -88,46 +88,46 @@ test('wrong editor, route, state, malformed and ambiguous callbacks cannot excha
 });
 
 test('already cancelled login does not start or open the browser', async () => {
-    const result = await runForgejoFlow({
-        async startForgejo() { assert.fail('must not start'); },
-        async exchangeForgejo() { assert.fail('must not exchange'); },
+    const result = await runBrowserLoginFlow({
+        async start() { assert.fail('must not start'); },
+        async exchange() { assert.fail('must not exchange'); },
     }, callbackUri, new ForgejoCallbacks(), async () => { assert.fail('must not open'); }, () => true);
     assert.equal(result, undefined);
 });
 
 test('provider failure ends login without token exchange', async () => {
     const callbacks = new ForgejoCallbacks();
-    await assert.rejects(runForgejoFlow({
-        async startForgejo() { return flow; },
-        async exchangeForgejo() { assert.fail('must not exchange'); },
+    await assert.rejects(runBrowserLoginFlow({
+        async start() { return flow; },
+        async exchange() { assert.fail('must not exchange'); },
     }, callbackUri, callbacks, async () => {
         callbacks.handleUri({ ...callback, query: new URLSearchParams({ state, error: 'login_failed' }).toString() });
         return true;
-    }, () => false, async () => {}), /Вход через Forgejo не удался/);
+    }, () => false, async () => {}), /Вход в браузере не завершился/);
 });
 
 test('cancellation after a valid callback does not exchange; later attempts have fresh state', async () => {
     const callbacks = new ForgejoCallbacks();
     let cancelled = false;
-    const result = await runForgejoFlow({
-        async startForgejo() { return flow; },
-        async exchangeForgejo() { assert.fail('cancelled flow must not exchange'); },
+    const result = await runBrowserLoginFlow({
+        async start() { return flow; },
+        async exchange() { assert.fail('cancelled flow must not exchange'); },
     }, callbackUri, callbacks, async () => {
         callbacks.handleUri(callback); cancelled = true; return true;
     }, () => cancelled, async () => {});
     assert.equal(result, undefined);
-    await assert.rejects(runForgejoFlow({
-        async startForgejo() { return { ...flow, state: 'n'.repeat(43), expires_in: 0 }; },
-        async exchangeForgejo() { assert.fail('stale callback must not exchange'); },
+    await assert.rejects(runBrowserLoginFlow({
+        async start() { return { ...flow, state: 'n'.repeat(43), expires_in: 0 }; },
+        async exchange() { assert.fail('stale callback must not exchange'); },
     }, callbackUri, callbacks, async () => { callbacks.handleUri(callback); return true; }, () => false), /истекло/);
 });
 
 test('explicit cancellation after Copy ends the pending flow without exchanging', async () => {
     const callbacks = new ForgejoCallbacks();
     let cancelled = false;
-    const result = await runForgejoFlow({
-        async startForgejo() { return flow; },
-        async exchangeForgejo() { assert.fail('must not exchange'); },
+    const result = await runBrowserLoginFlow({
+        async start() { return flow; },
+        async exchange() { assert.fail('must not exchange'); },
     }, callbackUri, callbacks, async () => false, () => cancelled,
     async () => { cancelled = true; });
     assert.equal(result, undefined);
@@ -137,9 +137,9 @@ test('explicit cancellation after Copy ends the pending flow without exchanging'
 test('a browser launcher exception allows manual completion of the same flow', async () => {
     const callbacks = new ForgejoCallbacks();
     let manualUrl = '';
-    const result = await runForgejoFlow({
-        async startForgejo() { return flow; },
-        async exchangeForgejo() { return auth; },
+    const result = await runBrowserLoginFlow({
+        async start() { return flow; },
+        async exchange() { return auth; },
     }, callbackUri, callbacks, async () => { throw new Error('no default browser'); }, () => false,
     async () => { callbacks.handleUri(callback); }, url => { manualUrl = url; });
     assert.deepEqual(result, auth);

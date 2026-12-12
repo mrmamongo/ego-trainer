@@ -1,0 +1,50 @@
+services:
+  loopback:
+    image: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
+    profiles: [mock]
+    depends_on:
+      bifrost:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${BIFROST_PILOT_PORT:-18080}:8080"
+    networks: [default, loopback]
+    volumes:
+      - ./loopback.conf:/etc/nginx/conf.d/default.conf:ro
+
+  bifrost:
+    image: maximhq/bifrost:v2.8.0@sha256:0aabbad1f76822d03071470fc1fdd05957392f5568080b74410f5a852123afc5
+    profiles: [mock]
+    depends_on:
+      mock-upstream:
+        condition: service_healthy
+    environment:
+      BIFROST_ADMIN_USERNAME: ${BIFROST_ADMIN_USERNAME:?Set BIFROST_ADMIN_USERNAME in .env}
+      BIFROST_ADMIN_PASSWORD: ${BIFROST_ADMIN_PASSWORD:?Set BIFROST_ADMIN_PASSWORD in .env}
+      VIBE_MOCK_UPSTREAM_KEY: ${VIBE_MOCK_UPSTREAM_KEY:?Set VIBE_MOCK_UPSTREAM_KEY in .env}
+    volumes:
+      - bifrost-data:/app/data
+      - ./bifrost.mock.json:/app/data/config.json:ro
+      - ./pricing.mock.json:/app/pricing.mock.json:ro
+      - ./model-parameters.mock.json:/app/model-parameters.mock.json:ro
+
+  mock-upstream:
+    image: python:3.12-alpine@sha256:f78d4aeebc7903c6a445e7480e2d765dc0f67e6d235564e66f1f556172e60612
+    profiles: [mock]
+    command: [python, /mock-upstream.py]
+    environment:
+      VIBE_MOCK_UPSTREAM_KEY: ${VIBE_MOCK_UPSTREAM_KEY:?Set VIBE_MOCK_UPSTREAM_KEY in .env}
+    volumes:
+      - ./mock-upstream.py:/mock-upstream.py:ro
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 5
+
+networks:
+  default:
+    internal: true
+  loopback:
+
+volumes:
+  bifrost-data:

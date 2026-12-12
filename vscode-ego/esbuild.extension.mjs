@@ -1,10 +1,6 @@
 #!/usr/bin/env node
-/** Bundle the extension host entry → out/extension.cjs (Node18 CommonJS).
- *
- * marked v18 is ESM-only and requires Node ≥ 20, but VS Code ^1.85 runs on
- * Node 18. esbuild transpiles `marked` into the host bundle so the packaged
- * .vsix needs no runtime node_modules. Only `vscode` is external because the
- * extension host provides it at runtime.
+/** Bundle the host entry for the Node 22 runtime of VS Code 1.106+.
+ * Pi's ESM packages are loaded only when selected and included as VSIX dependencies.
  */
 
 import * as esbuild from 'esbuild';
@@ -20,8 +16,8 @@ const options = {
     outfile: join(__dirname, 'out', 'extension.cjs'),
     format: 'cjs',
     platform: 'node',
-    target: 'node18',
-    external: ['vscode'],
+    target: 'node22',
+    external: ['vscode', '@earendil-works/pi-agent-core', '@earendil-works/pi-ai'],
     sourcemap: false,
     minify: true,
     logLevel: 'info',

@@ -7,7 +7,11 @@ out/**/*.map
 out/**/*.d.ts
 out/extension.js
 out/extension.js.map
-node_modules/**
+node_modules/marked/**
+node_modules/**/*.map
+node_modules/**/*.d.ts
+node_modules/**/*.d.mts
+node_modules/**/*.d.cts
 package-lock.json
 tsconfig.json
 esbuild.*.mjs

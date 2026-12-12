@@ -14,9 +14,11 @@ from fastapi.staticfiles import StaticFiles
 from ego_server import __version__
 from ego_server.analytics import record_event
 from ego_server.branding import render_landing
-from ego_server.config import settings, validate_runtime_settings
+from ego_server.config import VIBE_INFERENCE_PREFIX, settings, validate_runtime_settings
 from ego_server.db import init_db
 from ego_server.deps import DbDep
+from ego_server.discovery import router as discovery_router
+from ego_server.docs_mcp import router as docs_mcp_router
 from ego_server.routers import ai as ai_router
 from ego_server.routers import admin as admin_router
 from ego_server.routers import (
@@ -25,6 +27,7 @@ from ego_server.routers import (
     auth,
     challenges,
     check,
+    editor_auth,
     extension,
     forgejo_auth,
     lessons,
@@ -32,6 +35,8 @@ from ego_server.routers import (
     projects,
     run as run_router,
     tasks,
+    vibe,
+    vibe_inference,
 )
 from ego_server.static_pages import static_page_response
 
@@ -69,7 +74,10 @@ app.add_middleware(
 )
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
 
+app.include_router(discovery_router)
+app.include_router(docs_mcp_router)
 app.include_router(auth.router, prefix="/auth", tags=["auth"])
+app.include_router(editor_auth.router, prefix="/auth", tags=["auth"])
 app.include_router(forgejo_auth.router, prefix="/auth", tags=["auth"])
 app.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
 app.include_router(challenges.router, prefix="/challenges", tags=["challenges"])
@@ -79,6 +87,8 @@ app.include_router(progress.router, prefix="/progress", tags=["progress"])
 app.include_router(check.router, prefix="/check", tags=["check"])
 app.include_router(run_router.router, prefix="/run", tags=["run"])
 app.include_router(ai_router.router, prefix="/ai", tags=["ai"])
+app.include_router(vibe.router, prefix="/vibe", tags=["vibe"])
+app.include_router(vibe_inference.router, prefix=VIBE_INFERENCE_PREFIX, tags=["vibe"])
 app.include_router(ai_router.admin_router, prefix="/admin/ai", tags=["ai-admin"])
 app.include_router(admin_router.router, prefix="/admin", tags=["admin"])
 app.include_router(admin_settings.router, prefix="/admin", tags=["admin-settings"])
@@ -121,7 +131,13 @@ async def admin_panel() -> HTMLResponse:
 @app.get("/student/", include_in_schema=False)
 async def student_panel(request: Request, db: DbDep) -> FileResponse:
     record_event(db, request, "student_view")
-    return FileResponse(_STATIC_DIR / "student.html", headers={"Cache-Control": "no-store"})
+    headers = {"Cache-Control": "no-store"}
+    if "editor_login" in request.query_params:
+        headers.update({
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "frame-ancestors 'none'",
+        })
+    return FileResponse(_STATIC_DIR / "student.html", headers=headers)
 
 
 @app.get("/ide", include_in_schema=False)
