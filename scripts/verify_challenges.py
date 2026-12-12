@@ -76,7 +76,7 @@ def verify_challenge(folder, timeout: float) -> list[dict]:
     rows = []
     for index, stage in enumerate(stages):
         reference = run_stage_check(
-            stage.task, projects["solution"], stages=stages, timeout=timeout
+            stage.task, projects["solution"], stages=stages, workspace=workspace, timeout=timeout
         )
         assert reference.all_passed, (stage.task.id, "solution/ fails", failures(reference))
         smoke = count_smoke_checks(reference)
@@ -91,7 +91,7 @@ def verify_challenge(folder, timeout: float) -> list[dict]:
         }
         if "starter" in projects and stage.number == 1:
             starter = run_stage_check(
-                stage.task, projects["starter"], stages=stages, timeout=timeout
+                stage.task, projects["starter"], stages=stages, workspace=workspace, timeout=timeout
             )
             assert starter.passed_tests <= ALLOWED_STARTER_PASSES, (
                 stage.task.id,
@@ -102,21 +102,24 @@ def verify_challenge(folder, timeout: float) -> list[dict]:
         # Level counts come from the starter when present (the reference
         # passes everything and says nothing about the smoke/full split).
         sample = projects.get("starter", projects["solution"])
-        if (
-            count_smoke_checks(run_stage_check(stage.task, sample, stages=[stage], timeout=timeout))
-            < 3
-        ):
+        sample_result = run_stage_check(
+            stage.task, sample, stages=[stage], workspace=workspace, timeout=timeout
+        )
+        if count_smoke_checks(sample_result) < 3:
             raise AssertionError((stage.task.id, "fewer than three smoke checks"))
-        if not _has_full_check(stage, sample, timeout):
+        if not _has_full_check(stage, sample, workspace, timeout):
             raise AssertionError((stage.task.id, "no full checks"))
         current = _stage_project_name(stage.number)
         if current in projects:
-            exact = run_stage_check(stage.task, projects[current], stages=stages, timeout=timeout)
+            exact = run_stage_check(
+                stage.task, projects[current], stages=stages, workspace=workspace, timeout=timeout
+            )
             assert exact.all_passed, (current, "fails its own stage", failures(exact))
             if index + 1 < len(stages):
                 following = stages[index + 1]
                 later = run_stage_check(
-                    following.task, projects[current], stages=stages, timeout=timeout
+                    following.task, projects[current], stages=stages, workspace=workspace,
+                    timeout=timeout,
                 )
                 assert not later.all_passed, (current, "already passes", following.task.id)
         print(json.dumps(row, ensure_ascii=False), flush=True)
@@ -129,9 +132,13 @@ def _stage_project_name(number: int) -> str:
     return f"stage_{number:02}.solution"
 
 
-def _has_full_check(stage: StageTests, files: dict[str, str], timeout: float) -> bool:
+def _has_full_check(
+    stage: StageTests, files: dict[str, str], workspace: dict | None, timeout: float,
+) -> bool:
     """True when the stage has at least one behaviour check at ``full`` level."""
-    result = run_stage_check(stage.task, files, stages=[stage], level="full", timeout=timeout)
+    result = run_stage_check(
+        stage.task, files, stages=[stage], level="full", workspace=workspace, timeout=timeout
+    )
     return any(tr.level == "full" and not _is_rule_result(tr) for tr in result.results)
 
 
