@@ -1,0 +1,12 @@
+id: reverse_tunnel
+code: TUN
+name: "Свой обратный TCP-туннель"
+description: "Передай файл через прямой прокси, раздели релей и агент и проверь параллельные передачи после перезапуска агента."
+order: 2
+level: hard
+kind: challenge
+workspace:
+  entry: proxy.py
+  include: ["*.py", "README.md"]
+  max_files: 20
+  max_bytes: 200000

@@ -1,0 +1,5 @@
+schema_version: 1
+projects:
+  - id: agent-network
+    path: projects/agent-network
+    enabled: true

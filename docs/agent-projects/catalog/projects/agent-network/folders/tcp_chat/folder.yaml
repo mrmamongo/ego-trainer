@@ -1,0 +1,12 @@
+id: tcp_chat
+code: CHAT
+name: "Свой TCP-чат"
+description: "Многопользовательский чат на Python. Собери сообщения из потока байтов, подключи трёх собеседников и сохрани разговор после выхода одного из них."
+order: 1
+level: medium
+kind: challenge
+workspace:
+  entry: server.py
+  include: ["*.py", "tests/*.py"]
+  max_files: 20
+  max_bytes: 200000

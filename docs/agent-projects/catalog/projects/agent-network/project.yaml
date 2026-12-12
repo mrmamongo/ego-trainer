@@ -1,0 +1,8 @@
+id: agent-network
+name: "Сетевые проекты с Pi"
+description: "Собери TCP-чат, затем преврати двунаправленный прокси в обратный туннель. Каждый проект проверяется на живых соединениях."
+version: "0.1.0"
+order: 4
+default_locale: ru
+tags: [challenge, networking, pi]
+version_policy: declare
