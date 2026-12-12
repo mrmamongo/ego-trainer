@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -545,9 +546,10 @@ def as_runner(fake: FakeRunner, dry_run: bool = False) -> release.Runner:
 class FakeFetch:
     """Serves every path with 200; records (port, path)."""
 
-    def __init__(self, fail_paths=()):
+    def __init__(self, fail_paths=(), vsix=None):
         self.calls: list[tuple[int, str]] = []
         self.fail_paths = set(fail_paths)
+        self.extension = release.vsix_metadata(vsix) if vsix else {"version": "0.2.0"}
 
     @property
     def paths(self):
@@ -560,7 +562,7 @@ class FakeFetch:
         if path == "/static/student.css":
             return 200, b'body{} [data-theme="dark"] {}'
         if path == "/extension/latest":
-            return 200, b'{"version": "0.2.0"}'
+            return 200, json.dumps(self.extension).encode()
         return 200, b'<script src="/static/a.js"></script>'
 
 
@@ -574,9 +576,19 @@ def _make_prod(root: Path, image="ego-trainer:cur"):
     with sqlite3.connect(root / "data" / "ego.db") as conn:
         for table in release.BASE_TABLES:
             conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, status TEXT)")
-        conn.execute("CREATE TABLE tasks (project_id TEXT, folder_id TEXT, version TEXT)")
+        conn.execute("CREATE TABLE projects (id TEXT PRIMARY KEY, archived INTEGER DEFAULT 0)")
+        conn.execute(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT, folder_id TEXT, "
+            "version TEXT, md_path TEXT, archived INTEGER DEFAULT 0)"
+        )
         conn.execute("CREATE TABLE lessons (id INTEGER PRIMARY KEY)")
     return root
+
+
+def _make_vsix(path: Path, version: str = "0.2.0") -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("extension/package.json", json.dumps({"version": version}))
+    return path
 
 
 def _docker_outputs(
@@ -773,8 +785,12 @@ def test_failed_live_check_rolls_back_env_and_content(tmp_path, capsys):
     assert (cfg.backup_dir / "ego-pre-release.db").exists()
     ups = [argv for argv in fake.calls if "up" in argv]
     assert len(ups) == 2
-    # No registry push after a failed release.
-    assert not any(argv[:2] == ["docker", "push"] for argv in fake.calls)
+    # Registry artifacts were staged before production switched; cleanup does
+    # not run while the service is back on its previous image.
+    pushes = [argv for argv in fake.calls if argv[:2] == ["docker", "push"]]
+    assert len(pushes) == 2
+    assert fake.calls.index(pushes[-1]) < fake.calls.index(ups[0])
+    assert not any(argv[:3] == ["docker", "image", "prune"] for argv in fake.calls)
     assert not cfg.lock_path.exists()
 
 
@@ -880,15 +896,14 @@ def test_live_counter_change_rolls_back(tmp_path, capsys, monkeypatch):
         monkeypatch.setattr(release.Release, "sync_tasks", real_sync)
     assert code == release.EXIT_ABORT
     assert "progress rows with status 'stale' changed 0 -> 1" in capsys.readouterr().err
-    assert not any(argv[:2] == ["docker", "push"] for argv in fake.calls)
+    assert not any(argv[:3] == ["docker", "image", "prune"] for argv in fake.calls)
     # The new project dir was rolled back away (it did not exist before).
     assert not (root / "content" / "projects" / "python-list").exists()
 
 
 def test_dry_run_vsix_does_not_publish_or_check_unpublished_metadata(tmp_path, capsys):
     root = _make_prod(tmp_path)
-    vsix = tmp_path / "cogito-0.2.3.vsix"
-    vsix.write_bytes(b"PK")
+    vsix = _make_vsix(tmp_path / "cogito-0.2.3.vsix", "0.2.3")
     cfg = release.Config(
         name="extension-0.2.3", expect_current="ego-trainer:cur",
         publish_vsix=vsix, root=root,
@@ -909,20 +924,22 @@ def test_dry_run_vsix_does_not_publish_or_check_unpublished_metadata(tmp_path, c
 
 def test_publish_vsix_checks_extension_latest(tmp_path, capsys):
     root = _make_prod(tmp_path)
-    vsix = tmp_path / "cogito-0.2.0.vsix"
-    vsix.write_bytes(b"PK")
+    vsix = _make_vsix(tmp_path / "cogito-0.2.0.vsix")
     cfg = release.Config(
         name="r1", expect_current="ego-trainer:cur", publish_vsix=vsix, root=root
     )
     fake = FakeRunner(_docker_outputs())
-    fetch = FakeFetch()
+    fetch = FakeFetch(vsix=vsix)
     assert release.run_release(
         cfg, run=as_runner(fake), fetch=fetch, getuid=lambda: 1000
     ) == release.EXIT_OK
     exec_calls = [argv for argv in fake.calls if argv[:2] == ["docker", "exec"]]
-    assert any("publish-extension" in argv for argv in exec_calls)
-    assert "/extension/latest" in fetch.paths
-    assert (root / "data" / "incoming" / "r1" / "cogito.vsix").read_bytes() == b"PK"
+    assert [argv[2] for argv in exec_calls if "publish-extension" in argv] == [
+        release.CANDIDATE_CONTAINER, release.LIVE_CONTAINER,
+    ]
+    assert (release.CANDIDATE_PORT, "/extension/latest") in fetch.calls
+    assert (release.LIVE_PORT, "/extension/latest") in fetch.calls
+    assert (root / "data" / "incoming" / "r1" / "cogito.vsix").read_bytes() == vsix.read_bytes()
     assert (cfg.backup_dir / "extension").is_dir()
 
 
@@ -930,21 +947,21 @@ def test_publish_vsix_already_in_incoming(tmp_path):
     root = _make_prod(tmp_path)
     vsix = root / "data" / "incoming" / "r1" / "cogito.vsix"
     vsix.parent.mkdir(parents=True)
-    vsix.write_bytes(b"PK")
+    _make_vsix(vsix)
+    contents = vsix.read_bytes()
     cfg = release.Config(
         name="r1", expect_current="ego-trainer:cur", publish_vsix=vsix, root=root
     )
     assert release.run_release(
-        cfg, run=as_runner(FakeRunner(_docker_outputs())), fetch=FakeFetch(),
+        cfg, run=as_runner(FakeRunner(_docker_outputs())), fetch=FakeFetch(vsix=vsix),
         getuid=lambda: 1000,
     ) == release.EXIT_OK
-    assert vsix.read_bytes() == b"PK"
+    assert vsix.read_bytes() == contents
 
 
 def test_dry_run_publish_vsix_writes_nothing(tmp_path, capsys):
     root = _make_prod(tmp_path)
-    vsix = tmp_path / "cogito-0.2.0.vsix"
-    vsix.write_bytes(b"PK")
+    vsix = _make_vsix(tmp_path / "cogito-0.2.0.vsix")
     cfg = release.Config(
         name="r1", expect_current="ego-trainer:cur", publish_vsix=vsix, root=root
     )
@@ -1001,6 +1018,7 @@ def test_build_parser_defaults():
     assert args.expect == ["k=1"]
     assert args.dry_run is False
     assert args.no_dark_theme_check is False
+    assert args.no_cleanup is False
 
 
 CATALOG = (
@@ -1059,3 +1077,144 @@ def test_rollback_restores_catalog(tmp_path, capsys):
     assert code == release.EXIT_ABORT
     assert (root / "content" / "catalog.yaml").read_text() == CATALOG
     assert not (root / "content" / "projects" / "python-oop").exists()
+
+
+def test_rollback_archives_new_project_and_retry_reactivates_only_real_files(tmp_path, monkeypatch):
+    root = _make_prod(tmp_path)
+    (root / "content" / "catalog.yaml").write_text(CATALOG)
+    content = tmp_path / "agent-network"
+    stage = "folders/tcp_chat/stage_01_protocol.md"
+    (content / stage).parent.mkdir(parents=True)
+    (content / stage).write_text("# stage")
+    cfg = _new_image_release(root, content={"agent-network": content})
+    with sqlite3.connect(cfg.live_db) as conn:
+        conn.execute("INSERT INTO progress (status) VALUES ('passed')")
+        conn.execute("INSERT INTO projects (id) VALUES ('xl-a')")
+
+    def sync(self, container):
+        candidate = self.cfg.release_dir / "candidate"
+        db_path = self.cfg.live_db if container == release.LIVE_CONTAINER else candidate / "data/ego.db"
+        content_root = self.cfg.content_root if container == release.LIVE_CONTAINER else candidate / "content"
+        if not (content_root / "projects/agent-network" / stage).is_file():
+            return
+        # Match the real sync behavior: absent catalog rows are retained and
+        # an upsert does not change archive flags.
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("INSERT OR IGNORE INTO projects (id) VALUES ('agent-network')")
+            conn.execute(
+                "INSERT OR IGNORE INTO tasks (id, project_id, md_path) "
+                "VALUES ('CHAT01', 'agent-network', ?)",
+                ("/content/projects/agent-network/" + stage,),
+            )
+
+    monkeypatch.setattr(release.Release, "sync_tasks", sync)
+
+    class LiveBroken(FakeFetch):
+        def __call__(self, port, path, tries=1):
+            if port == release.LIVE_PORT and path == "/panel":
+                return 404, b""
+            return super().__call__(port, path, tries)
+
+    fake = FakeRunner(_docker_outputs())
+    assert release.run_release(cfg, run=as_runner(fake), fetch=LiveBroken()) == release.EXIT_ABORT
+    with sqlite3.connect(cfg.live_db) as conn:
+        assert conn.execute("SELECT id, archived FROM projects ORDER BY id").fetchall() == [
+            ("agent-network", 1), ("xl-a", 0),
+        ]
+        assert conn.execute("SELECT id, archived FROM tasks").fetchall() == [("CHAT01", 1)]
+        assert conn.execute("SELECT status FROM progress").fetchall() == [("passed",)]
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, md_path, archived) "
+            "VALUES ('CHAT-OLD', 'agent-network', '/content/projects/agent-network/absent.md', 1)"
+        )
+    assert not (root / "content/projects/agent-network").exists()
+
+    retry = release.Config(
+        name="r2", expect_current="ego-trainer:cur", root=root, content=cfg.content,
+    )
+    assert release.run_release(retry, run=as_runner(fake), fetch=FakeFetch()) == release.EXIT_OK
+    with sqlite3.connect(cfg.live_db) as conn:
+        assert conn.execute("SELECT id, archived FROM projects ORDER BY id").fetchall() == [
+            ("agent-network", 0), ("xl-a", 0),
+        ]
+        assert conn.execute("SELECT id, archived FROM tasks ORDER BY id").fetchall() == [
+            ("CHAT-OLD", 1), ("CHAT01", 0),
+        ]
+        assert conn.execute("SELECT status FROM progress").fetchall() == [("passed",)]
+
+
+@pytest.mark.parametrize("had_extension", [True, False])
+def test_failed_live_vsix_publication_restores_previous_distribution(tmp_path, had_extension, capsys):
+    root = _make_prod(tmp_path)
+    directory = root / "data/extension"
+    if had_extension:
+        (directory / "latest.json").write_text('{"version": "0.1.0"}')
+        (directory / "cogito-0.1.0.vsix").write_bytes(b"old package")
+    else:
+        directory.rmdir()
+    package = _make_vsix(tmp_path / "new.vsix")
+    cfg = _new_image_release(root, publish_vsix=package)
+    outputs = _docker_outputs()
+    docker = outputs["docker"]
+
+    def simulate(argv):
+        if argv[:3] == ["docker", "exec", release.LIVE_CONTAINER] and "publish-extension" in argv:
+            directory.mkdir(exist_ok=True)
+            (directory / "latest.json").write_text('{"version": "0.2.0"}')
+            (directory / "cogito-0.2.0.vsix").write_bytes(b"new package")
+            raise release.CommandFailed("publication command failed after writing files")
+        return docker(argv)
+
+    outputs["docker"] = simulate
+    fake = FakeRunner(outputs)
+    assert release.run_release(cfg, run=as_runner(fake), fetch=FakeFetch(vsix=package)) == release.EXIT_ABORT
+    assert "ROLLED BACK" in capsys.readouterr().err
+    assert "COGITO_IMAGE=ego-trainer:cur" in cfg.env_path.read_text()
+    if had_extension:
+        assert (directory / "latest.json").read_text() == '{"version": "0.1.0"}'
+        assert (directory / "cogito-0.1.0.vsix").read_bytes() == b"old package"
+        assert not (directory / "cogito-0.2.0.vsix").exists()
+    else:
+        assert not directory.exists()
+
+
+def test_candidate_rejects_mismatched_vsix_metadata_before_live_changes(tmp_path, capsys):
+    root = _make_prod(tmp_path)
+    package = _make_vsix(tmp_path / "new.vsix")
+    cfg = _new_image_release(root, publish_vsix=package)
+    fake = FakeRunner(_docker_outputs())
+    fetch = FakeFetch(vsix=package)
+    fetch.extension["sha256"] = "0" * 64
+    assert release.run_release(cfg, run=as_runner(fake), fetch=fetch) == release.EXIT_ABORT
+    assert "candidate: /extension/latest does not match the staged VSIX" in capsys.readouterr().err
+    assert not any(argv[:2] == ["docker", "push"] or "up" in argv for argv in fake.calls)
+    assert not (cfg.release_dir / "candidate").exists()
+    assert not cfg.backup_dir.exists()
+
+
+def test_registry_failure_does_not_change_live_content_or_image(tmp_path, capsys):
+    root = _make_prod(tmp_path)
+    content = tmp_path / "new"
+    content.mkdir()
+    cfg = _new_image_release(root, content={"agent-network": content})
+    command = ("docker", "push", "-q", cfg.registry_image())
+    fake = FakeRunner(_docker_outputs(), failing=[command])
+    assert release.run_release(cfg, run=as_runner(fake), fetch=FakeFetch()) == release.EXIT_ABORT
+    assert "command failed" in capsys.readouterr().err
+    assert "COGITO_IMAGE=ego-trainer:cur" in cfg.env_path.read_text()
+    assert not cfg.content_dest("agent-network").exists()
+    assert not any("up" in argv for argv in fake.calls)
+    assert not cfg.lock_path.exists()
+
+
+def test_no_cleanup_preserves_local_images_and_builder_cache(tmp_path):
+    root = _make_prod(tmp_path)
+    cfg = _new_image_release(root, no_cleanup=True)
+    assert release.build_parser().parse_args(["--no-cleanup"]).no_cleanup
+    fake = FakeRunner(_docker_outputs(images="ego-trainer:cur\nego-trainer:new\npostgres:16\n"))
+    assert release.run_release(cfg, run=as_runner(fake), fetch=FakeFetch()) == release.EXIT_OK
+    assert not any(
+        argv[:2] in (["docker", "rmi"], ["docker", "images"])
+        or argv[:3] in (["docker", "image", "prune"], ["docker", "builder", "prune"])
+        for argv in fake.calls
+    )

@@ -21,20 +21,15 @@ content-f610d0b, release-6c2f86f, ...) into one committed, reusable flow:
 4. backup — the live DB (backup API), ``.env``, the content dirs that will
    be replaced and (with ``--publish-vsix``) the current extension dir go to
    ``/opt/cogito/releases/<name>/backup``.
-5. switch — place new content, sync tasks, switch ``COGITO_IMAGE`` in
-   ``.env``, ``docker compose up -d --no-deps cogito-server``; if the new
-   container does not become healthy, ``.env`` is restored and the previous
-   image is brought back.
-6. live checks — the same checks as on the candidate, now against
+5. publish image — push the candidate's registry tags before changing live state.
+6. switch — place new content, switch ``COGITO_IMAGE`` in ``.env`` when needed,
+   then sync tasks with the selected image.
+7. live checks — the same checks as on the candidate, now against
    ``127.0.0.1:18081``. Any failure rolls the release back (``.env`` and
    content from the backup), failure to roll back is reported loudly.
-7. optional ``--publish-vsix`` — copy the package into
-   ``/opt/cogito/incoming/<name>/`` (mounted read-only as
-   ``/var/lib/ego/incoming``), run ``ego-server admin publish-extension``
-   inside the container and check ``/extension/latest``.
-8. publish — tag and push the running image as
-   ``git.born-in-july.ru/mrmamongo/cogito:<name>`` (and ``:v<name>`` for the
-   git release tag) so a rollback can pull it back.
+8. optional ``--publish-vsix`` — publish first on the candidate's copied data,
+   then on the live container, and check its version, size and digest. On failure
+   restore the previous extension directory and hide newly introduced catalog rows.
 9. cleanup — only the running image stays locally (other ``ego-trainer:``
    and registry tags are removed, image and builder caches pruned), root
    disk usage is printed, then ``DEPLOY OK``.
@@ -49,6 +44,7 @@ Exit codes: 0 — DEPLOY OK; 1 — aborted (precondition/check/rollback);
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -59,9 +55,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path("/opt/cogito")
 REGISTRY = "git.born-in-july.ru/mrmamongo/cogito"
@@ -200,6 +198,63 @@ def add_catalog_projects(text: str, projects: list[str]) -> str:
     return lines
 
 
+def vsix_metadata(path: Path) -> dict:
+    """Read the packaged version and fingerprint without loading the VSIX in memory."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            manifest = archive.getinfo("extension/package.json")
+            if manifest.file_size > 1024 * 1024:
+                raise ValueError("extension manifest is too large")
+            version = json.loads(archive.read(manifest)).get("version")
+            if not isinstance(version, str) or not version.strip():
+                raise ValueError("invalid extension version")
+        digest = hashlib.sha256()
+        size = 0
+        with path.open("rb") as source:
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
+                size += len(chunk)
+        return {"version": version.strip(), "size": size, "sha256": digest.hexdigest()}
+    except (AttributeError, KeyError, OSError, ValueError, zipfile.BadZipFile) as exc:
+        raise CheckFailed(f"cannot validate VSIX {path.name}: {exc}") from exc
+
+
+def set_introduced_catalog_visibility(
+    db_path: Path, content_root: Path, projects: list[str], *, visible: bool,
+) -> None:
+    """Hide a rolled-back project or reopen paths shipped by a successful retry.
+
+    Catalog sync retains absent rows and preserves archive flags. Scope checks
+    here therefore only touch projects newly listed by this release, never
+    restore the live DB wholesale, and never delete learner or catalog history.
+    """
+    if not projects:
+        return
+    with closing(sqlite3.connect(db_path, timeout=10.0)) as conn, conn:
+        for project in projects:
+            conn.execute("UPDATE tasks SET archived = 1 WHERE project_id = ?", (project,))
+            restored = []
+            if visible:
+                stored_root = PurePosixPath("/content/projects") / project
+                directory = (content_root / "projects" / project).resolve()
+                for task_id, raw_path in conn.execute(
+                    "SELECT id, md_path FROM tasks WHERE project_id = ?", (project,),
+                ):
+                    try:
+                        relative = PurePosixPath(raw_path).relative_to(stored_root)
+                    except (TypeError, ValueError):
+                        continue
+                    file = (directory / relative).resolve()
+                    if file.is_relative_to(directory) and file.is_file():
+                        restored.append((task_id, project))
+                conn.executemany(
+                    "UPDATE tasks SET archived = 0 WHERE id = ? AND project_id = ?", restored,
+                )
+            conn.execute(
+                "UPDATE projects SET archived = ? WHERE id = ?", (int(not restored), project),
+            )
+
+
 def _quote_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
@@ -248,7 +303,7 @@ def read_counts(db_path: Path | str, expect: dict[str, int] | None = None) -> di
     so a report on a throwaway DB copy does not keep the file locked.
     """
     queries = check_sql(expect)
-    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    db = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
     try:
         base = {
             table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
@@ -554,6 +609,7 @@ class Config:
     publish_vsix: Path | None = None
     notes: str | None = None
     require_dark_theme: bool = True
+    no_cleanup: bool = False
     registry: str = REGISTRY
     root: Path = ROOT
 
@@ -670,6 +726,7 @@ def load_config(
     publish_vsix: str | None = None,
     notes: str | None = None,
     no_dark_theme_check: bool = False,
+    no_cleanup: bool = False,
     root: Path | str = ROOT,
 ) -> Config:
     """Merge the JSON config file with CLI values (CLI wins) and validate.
@@ -773,6 +830,7 @@ def load_config(
         publish_vsix=vsix_path,
         notes=raw_notes,
         require_dark_theme=not no_dark_theme_check,
+        no_cleanup=no_cleanup,
         root=Path(root),
     )
 
@@ -798,6 +856,9 @@ class Release:
         self.dry_run = dry_run
         self.old_env: str | None = None
         self.old_content: dict[str, Path | None] = {}
+        self.introduced_projects: list[str] = []
+        self.expected_vsix: dict | None = None
+        self.vsix_attempted = False
         self.before: dict = {}
         self.switched = False
         self.compose = [
@@ -868,6 +929,8 @@ class Release:
         pinned = env_image(env_text)
         if pinned is None:
             raise ReleaseError("COGITO_IMAGE is missing from .env")
+        if pinned != cfg.expect_current:
+            raise ReleaseError(f".env has COGITO_IMAGE={pinned!r}, expected {cfg.expect_current!r}")
         print(f"  .env COGITO_IMAGE={pinned}")
         if cfg.image and not self.dry_run:
             if self.image_ref(cfg.image) is None:
@@ -878,6 +941,13 @@ class Release:
             print(f"  image {cfg.image} is present")
         if self.old_env is None:
             self.old_env = env_text
+        if cfg.content:
+            catalog = cfg.catalog_path.read_text(encoding="utf-8")
+            self.introduced_projects = [
+                project for project in cfg.content if add_catalog_projects(catalog, [project]) != catalog
+            ]
+        if cfg.publish_vsix:
+            self.expected_vsix = vsix_metadata(cfg.publish_vsix)
 
     def running_image(self) -> str:
         """Image reference the live container runs (``Config.Image``)."""
@@ -941,6 +1011,8 @@ class Release:
             ])
             self.sync_tasks(CANDIDATE_CONTAINER)
             self.check_pages(CANDIDATE_PORT, "candidate")
+            if cfg.publish_vsix:
+                self.publish_vsix(candidate=cand)
             self.run(["docker", "rm", "-f", CANDIDATE_CONTAINER], check=False)
             return
         shutil.rmtree(cand, ignore_errors=True)
@@ -961,25 +1033,30 @@ class Release:
         self._chown_if_root(cand)
         before = read_counts(cand / "data" / "ego.db", cfg.expect)
         self.run(["docker", "rm", "-f", CANDIDATE_CONTAINER], check=False)
-        self.run([
-            "docker", "run", "-d", "--name", CANDIDATE_CONTAINER, "--init",
-            "-p", f"127.0.0.1:{CANDIDATE_PORT}:8000",
-            "-e", f"EGO_JWT_SECRET={CANDIDATE_JWT_SECRET}",
-            "-e", "EGO_DB_PATH=/var/lib/ego/ego.db",
-            "-e", "EGO_TASKS_REPO_URL=/content",
-            "-v", f"{cand / 'data'}:/var/lib/ego",
-            "-v", f"{cand / 'content'}:/content:ro",
-            self.source_image,
-        ])
-        self.require(CANDIDATE_PORT, "/health", "candidate", tries=60)
         try:
+            self.run([
+                "docker", "run", "-d", "--name", CANDIDATE_CONTAINER, "--init",
+                "-p", f"127.0.0.1:{CANDIDATE_PORT}:8000",
+                "-e", f"EGO_JWT_SECRET={CANDIDATE_JWT_SECRET}",
+                "-e", "EGO_DB_PATH=/var/lib/ego/ego.db",
+                "-e", "EGO_TASKS_REPO_URL=/content",
+                "-v", f"{cand / 'data'}:/var/lib/ego",
+                "-v", f"{cand / 'content'}:/content:ro",
+                self.source_image,
+            ])
+            self.require(CANDIDATE_PORT, "/health", "candidate", tries=60)
             self.sync_tasks(CANDIDATE_CONTAINER)
+            set_introduced_catalog_visibility(
+                cand / "data" / "ego.db", cand / "content", self.introduced_projects, visible=True,
+            )
             self.check_pages(CANDIDATE_PORT, "candidate")
             after = read_counts(cand / "data" / "ego.db", cfg.expect)
             problems = compare_counts(after, before, cfg.expect, "candidate")
             if problems:
                 raise CheckFailed("\n".join(problems))
             print(f"  candidate counters: {after}")
+            if cfg.publish_vsix:
+                self.publish_vsix(candidate=cand)
         finally:
             self.run(["docker", "rm", "-f", CANDIDATE_CONTAINER], check=False)
             self._remove(cand)
@@ -1095,33 +1172,49 @@ class Release:
             raise ReleaseError(f"new container is unhealthy: /health -> {status}")
         print(f"  switched to {cfg.new_image}")
 
-    def publish_vsix(self) -> None:
+    def publish_vsix(self, *, candidate: Path | None = None) -> None:
         cfg = self.cfg
-        assert cfg.publish_vsix is not None
-        self.step(f"publish extension {cfg.publish_vsix.name}")
-        dest = cfg.incoming_vsix()
+        assert cfg.publish_vsix is not None and self.expected_vsix is not None
+        label = "candidate" if candidate else "live"
+        container = CANDIDATE_CONTAINER if candidate else LIVE_CONTAINER
+        port = CANDIDATE_PORT if candidate else LIVE_PORT
+        self.step(f"{label}: publish extension {cfg.publish_vsix.name}")
+        dest = (
+            candidate / "data" / "incoming" / cfg.name / "cogito.vsix"
+            if candidate else cfg.incoming_vsix()
+        )
         if self.dry_run:
             print(f"  would copy {cfg.publish_vsix} -> {dest}")
         elif cfg.publish_vsix.resolve() != dest.resolve():
-            # The package may already sit at incoming/<name>/cogito.vsix.
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(cfg.publish_vsix, dest)
+            self._chown_if_root(dest, recursive=False)
         argv = [
-            "docker", "exec", LIVE_CONTAINER, "ego-server", "admin",
+            "docker", "exec", container, "ego-server", "admin",
             "publish-extension", "--vsix", str(cfg.incoming_remote()),
         ]
         if cfg.notes:
             argv += ["--notes", cfg.notes]
+        if not self.dry_run:
+            if vsix_metadata(dest) != self.expected_vsix:
+                raise CheckFailed(f"{label}: staged extension package changed during the release")
+            if not candidate:
+                # The CLI may make changes before returning a failure.
+                self.vsix_attempted = True
         print(f"  {self.run(argv, read_empty='(publish skipped in dry run)')}")
         if self.dry_run:
-            print("  would check /extension/latest after publishing")
+            print(f"  would check /extension/latest matches version {self.expected_vsix['version']} and SHA-256")
             return
-        body = self.require(LIVE_PORT, "/extension/latest", "live", tries=5)
+        body = self.require(port, "/extension/latest", label, tries=5)
         try:
             payload = json.loads(body.decode("utf-8"))
         except ValueError:
-            raise CheckFailed("live: /extension/latest is not JSON") from None
-        print(f"  /extension/latest OK: version {payload.get('version')}")
+            raise CheckFailed(f"{label}: /extension/latest is not JSON") from None
+        if not isinstance(payload, dict) or any(
+            payload.get(field) != expected for field, expected in self.expected_vsix.items()
+        ):
+            raise CheckFailed(f"{label}: /extension/latest does not match the staged VSIX")
+        print(f"  /extension/latest OK: version {self.expected_vsix['version']} and SHA-256")
 
     def publish_image(self) -> None:
         cfg = self.cfg
@@ -1134,6 +1227,9 @@ class Release:
 
     def cleanup(self) -> None:
         cfg = self.cfg
+        if cfg.no_cleanup:
+            self.step("cleanup skipped (--no-cleanup)")
+            return
         self.step("cleanup: keep only the running image")
         images = self.run(
             ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
@@ -1147,9 +1243,16 @@ class Release:
         print(f"  disk: {format_disk(self.run(['df', '-h', str(cfg.root)], read_empty=''))}")
 
     def rollback(self) -> bool:
-        """Restore .env and content, bring the previous image back. True = clean."""
+        """Restore the previous live release without reverting learner data."""
         cfg = self.cfg
         print("\n!! rolling back")
+        extension_restored = True
+        if self.vsix_attempted:
+            try:
+                self.restore_extension()
+            except Exception as exc:  # noqa: BLE001 — still restore service and content
+                print(f"!! extension rollback failed: {exc}")
+                extension_restored = False
         try:
             if self.old_env is not None:
                 cfg.env_path.write_text(self.old_env, encoding="utf-8")
@@ -1167,6 +1270,9 @@ class Release:
             saved_catalog = cfg.backup_dir / "catalog.yaml"
             if cfg.content and saved_catalog.exists():
                 shutil.copy2(saved_catalog, cfg.catalog_path)
+            set_introduced_catalog_visibility(
+                cfg.live_db, cfg.content_root, self.introduced_projects, visible=False,
+            )
             self.run([*self.compose, "up", "-d", "--no-deps", COMPOSE_SERVICE])
             status, _ = self.http(LIVE_PORT, "/health", tries=45)
             if cfg.content:
@@ -1175,27 +1281,47 @@ class Release:
                 print(f"!! after rollback /health is {status}")
                 return False
             print("  rollback: previous image and content are live again")
-            return True
+            return extension_restored
         except Exception as exc:  # noqa: BLE001 — rollback must report, not crash
             print(f"!! rollback failed: {exc}")
             return False
+
+    def restore_extension(self) -> None:
+        """Restore the snapshot, including the absence of an earlier publication."""
+        destination = self.cfg.extension_dir
+        previous = self.cfg.backup_dir / "extension"
+        if previous.is_dir():
+            staging = destination.with_name(destination.name + ".rollback")
+            shutil.copytree(previous, staging)
+            self._chown_if_root(staging)
+            if destination.exists():
+                shutil.rmtree(destination)
+            staging.rename(destination)
+        elif destination.exists():
+            shutil.rmtree(destination)
+        print("  rollback: previous extension publication restored")
 
     # -- orchestration ---------------------------------------------------
     def execute(self) -> None:
         cfg = self.cfg
         self.preconditions()
-        if cfg.image or cfg.content:
+        if cfg.image or cfg.content or cfg.publish_vsix:
             self.candidate()
         self.backup()
+        self.publish_image()
         self.switched = True
         try:
             if cfg.content:
                 self.step("switch content")
                 self.place_content()
-                self.sync_tasks(LIVE_CONTAINER)
             if cfg.image:
                 self.step(f"switch image -> {cfg.image}")
                 self.switch_image()
+            if cfg.content:
+                self.sync_tasks(LIVE_CONTAINER)
+                set_introduced_catalog_visibility(
+                    cfg.live_db, cfg.content_root, self.introduced_projects, visible=True,
+                )
             self.step("live checks")
             self.require(LIVE_PORT, "/health", "live", tries=30)
             self.check_pages(LIVE_PORT, "live")
@@ -1206,6 +1332,10 @@ class Release:
                 raise CheckFailed("\n".join(problems))
             if cfg.publish_vsix:
                 self.publish_vsix()
+        except KeyboardInterrupt:
+            if not self.rollback():
+                print(f"ROLLBACK INCOMPLETE — restore manually from {cfg.backup_dir}", file=sys.stderr)
+            raise
         except Exception as exc:
             rolled_back = self.rollback()
             message = str(exc) or exc.__class__.__name__
@@ -1216,18 +1346,17 @@ class Release:
             )
             raise ReleaseError(f"release failed: {message}\n{tail}", rolled_back) from exc
         self.switched = False
-        self.publish_image()
 
     def plan(self) -> None:
         """Dry run: print what would happen; no docker, no file writes."""
         self.preconditions()
-        if self.cfg.image or self.cfg.content:
+        if self.cfg.image or self.cfg.content or self.cfg.publish_vsix:
             self.candidate()
         self.backup()
+        self.publish_image()
         if self.cfg.content:
             self.step("switch content")
             print(f"  would place {', '.join(sorted(self.cfg.content))}")
-            self.sync_tasks(LIVE_CONTAINER)
         if self.cfg.image:
             self.step(f"switch image -> {self.cfg.image}")
             new_env = replace_env_image(self.old_env or "", self.cfg.image)
@@ -1235,12 +1364,13 @@ class Release:
             self.run([*self.compose, "up", "-d", "--no-deps", COMPOSE_SERVICE])
         else:
             print(f"  image unchanged: {self.cfg.expect_current}")
+        if self.cfg.content:
+            self.sync_tasks(LIVE_CONTAINER)
         self.step("live checks")
         print(f"  would check 127.0.0.1:{LIVE_PORT}: /health, "
               f"{', '.join(DEFAULT_PAGES)}, their /static assets, counters")
         if self.cfg.publish_vsix:
             self.publish_vsix()
-        self.publish_image()
         self.cleanup()
 
 
@@ -1356,6 +1486,11 @@ def build_parser() -> argparse.ArgumentParser:
         help='skip the [data-theme="dark"] assertion on /static/student.css',
     )
     parser.add_argument(
+        "--no-cleanup",
+        action="store_true",
+        help="preserve local images and builder cache after the release",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="print the config and the plan; no docker commands, no file changes",
@@ -1383,6 +1518,7 @@ def main(
             publish_vsix=args.publish_vsix,
             notes=args.notes,
             no_dark_theme_check=args.no_dark_theme_check,
+            no_cleanup=args.no_cleanup,
         )
     except ConfigError as exc:
         parser.error(str(exc))  # argparse prints usage and exits with 2
