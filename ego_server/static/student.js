@@ -100,6 +100,7 @@
     authScreen.classList.add('hidden');
     dashboard.classList.remove('hidden');
     $('sidebar-toggle').classList.remove('hidden');
+    $('admin-panel-link').classList.toggle('hidden', state.user?.role !== 'admin');
     $('user-actions').classList.remove('hidden');
     $('user-name').textContent = state.user?.username || '';
   }
@@ -1219,6 +1220,7 @@
     leaveVibe();
     if (isEditorLogin) clearEditorLogin();
     state.user = null; state.tasks = []; state.progress = []; state.understanding = [];
+    $('admin-panel-link').classList.add('hidden');
     state.evidenceByTask = new Map(); state.evidenceAvailable = false; state.account = null;
     state.lessons = []; state.lessonDetails = new Map(); state.taskEpoch++;
     state.projects = []; state.projectById = new Map();

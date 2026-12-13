@@ -554,6 +554,13 @@ p { line-height: 1.65; }
   .reader-statement.markdown { font-size: 14px; }
   .reader-statement.markdown pre { padding: 15px; font-size: 11px; }
 }
+@media (max-width: 380px) {
+  .topbar-inner:has(#admin-panel-link:not(.hidden)) {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas: "toggle brand theme" "user user user";
+  }
+  .topbar-inner:has(#admin-panel-link:not(.hidden)) .user-actions { justify-self: end; }
+}
 @media (max-width: 760px) {
   .view-content[data-view="today"] { padding: 24px 16px 36px; }
   .today-grid { grid-template-columns: 1fr; }

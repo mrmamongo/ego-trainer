@@ -25,7 +25,7 @@ const egorActivity = { ...activityWindow, days: [
   { date: '2026-10-24', checks: 21 },
 ] };
 
-async function mockApi(page, { username = 'Егор', progress = egorProgress, activity = egorActivity } = {}) {
+async function mockApi(page, { username = 'Егор', role = 'student', progress = egorProgress, activity = egorActivity } = {}) {
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.route('**/*', async (route) => {
@@ -36,7 +36,7 @@ async function mockApi(page, { username = 'Егор', progress = egorProgress, a
     const json = (body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
     if (path === '/auth/providers') return json({ local: true, registration: true, forgejo: true });
     if (path === '/auth/login' && request.method() === 'POST') return json({ access_token: 'test-token' });
-    if (path === '/auth/me') return json({ id: 'egor', username, role: 'student' });
+    if (path === '/auth/me') return json({ id: 'egor', username, role });
     if (path === '/tasks') return json(tasks);
     if (path === '/projects') return json([{ id: 'python', name: 'Python с нуля', order: 0 }, { id: 'xl', name: 'XL-A', order: 1 }]);
     const taskMatch = path.match(/^\/tasks\/([^/]+)$/);
@@ -245,6 +245,7 @@ test('guest sees friendly login and opens the private dashboard after signing in
   });
   await page.goto('/student');
   await expect(page.getByRole('heading', { name: 'Рад тебя видеть!' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Админка', exact: true })).toHaveCount(0);
   await page.screenshot({ path: 'test-results/guest-desktop.png', fullPage: true });
   await page.setViewportSize({ width: 375, height: 812 });
   await expectNoOverflow(page);
@@ -263,6 +264,29 @@ test('guest sees friendly login and opens the private dashboard after signing in
   await expect(page.locator('button[data-date]')).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+for (const role of ['student', 'mentor', 'admin']) {
+  test(`admin panel navigation for ${role}`, async ({ page }) => {
+    await mockApi(page, { role });
+    await signIn(page);
+    await page.goto('/student');
+    await expect(page.getByRole('heading', { name: 'Мой прогресс', level: 1 })).toBeVisible();
+
+    const panel = page.getByRole('link', { name: 'Админка', exact: true });
+    if (role === 'admin') {
+      await expect(panel).toBeVisible();
+      await expect(panel).toHaveAttribute('href', '/panel');
+      await page.setViewportSize({ width: 320, height: 780 });
+      await expect(panel).toBeVisible();
+      await expectNoOverflow(page);
+      const brand = await page.locator('.brand-copy strong').boundingBox();
+      const theme = await page.locator('#theme-toggle').boundingBox();
+      expect(brand.x + brand.width).toBeLessThanOrEqual(theme.x);
+      await page.getByRole('button', { name: 'Выйти из аккаунта' }).click();
+    }
+    await expect(panel).toHaveCount(0);
+  });
+}
 
 test('guest can sign in on a direct task link and stays on that task', async ({ page }) => {
   await mockApi(page);
