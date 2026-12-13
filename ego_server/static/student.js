@@ -17,7 +17,7 @@
     ? new URLSearchParams(location.search).getAll('editor_login') : [];
   const isEditorLogin = editorStates.length > 0;
   const editorLoginState = editorStates.length === 1 && loginProof.test(editorStates[0]) ? editorStates[0] : null;
-  const validViews = ['today', 'course', 'theory', 'vscode', 'vibe'];
+  const validViews = ['today', 'theory', 'vscode', 'vibe'];
   const state = {
     token: localStorage.getItem('ego_student_token'), user: null, providers: null,
     tasks: [], progress: [], understanding: [], evidenceByTask: new Map(),
@@ -1191,13 +1191,7 @@
     if (!state.user) return;
     let route = readRoute();
     if (route.view !== 'vibe') leaveVibe();
-    if (state.catalogLoaded && route.view === 'course') {
-      const next = L.pickNextTask(state.tasks, stateOf) || state.tasks[0];
-      if (next) {
-        history.replaceState({}, '', taskUrl(next.id));
-        route = readRoute();
-      }
-    } else if (route.view === 'theory' && !route.lessonId && state.lessons.length) {
+    if (route.view === 'theory' && !route.lessonId && state.lessons.length) {
       history.replaceState({}, '', viewUrl('theory', state.lessons[0].id));
       route = readRoute();
     }
@@ -1215,12 +1209,6 @@
     else if (route.view === 'task') void renderTask(route);
     else if (route.view === 'theory') void renderLessonReader(route);
     else if (route.view === 'vscode') renderVSCode();
-    else {
-      document.title = 'Мой курс — Cogito';
-      const empty = h('div', 'empty-state');
-      append(empty, h('h2', '', 'Задачи скоро появятся'), h('p', '', 'Как только преподаватель добавит задания, они появятся в списке слева.'));
-      root.replaceChildren(empty);
-    }
     if (focus) {
       window.scrollTo({ top: 0, behavior: 'instant' });
       root.focus({ preventScroll: true });

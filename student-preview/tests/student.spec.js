@@ -312,6 +312,19 @@ test('empty progress shows an empty calendar and a link to the first task', asyn
   expect(errors).toEqual([]);
 });
 
+test('legacy course bookmarks stay in the cabinet until a task is selected', async ({ page }) => {
+  const errors = await mockApi(page, { progress: [] });
+  await signIn(page);
+  await page.goto('/student?view=course');
+
+  await expect(page.getByRole('heading', { name: 'Мой прогресс', level: 1 })).toBeVisible();
+  await expect(page).toHaveURL('/student?view=course');
+  await page.getByRole('link', { name: /Читать условие/ }).click();
+  await expect(page).toHaveURL('/student/tasks/V01');
+  await expect(page.getByRole('heading', { name: 'Первая переменная', level: 1 })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('calendar displays exact UTC day counts and moves selection with arrow keys', async ({ page }) => {
   const errors = await mockApi(page);
   await signIn(page);

@@ -62,7 +62,7 @@ def test_student_entry_points_are_public_and_no_store(client, url):
     assert response.headers["cache-control"] == "no-store"
     assert 'id="auth-screen"' in response.text
     assert 'id="dashboard"' in response.text
-    assert 'src="/static/student.js"' in response.text
+    assert re.search(r'src="/static/student\.js\?v=[0-9a-f]{12}"', response.text)
 
 
 @pytest.mark.parametrize(
