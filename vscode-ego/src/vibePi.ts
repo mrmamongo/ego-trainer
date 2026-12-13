@@ -17,6 +17,7 @@ interface PiVibeOptions {
     apiKey: string;
     baseUrl: string;
     model: string;
+    instructorInstructions?: string;
     tools: VibeTool[];
     onText(text: string): void;
     onToolEvent?(event: VibeToolEvent): void;
@@ -99,7 +100,9 @@ export async function createPiVibeSession(options: PiVibeOptions): Promise<PiVib
     // Agent core keeps a transcript in memory and only knows about explicitly supplied tools.
     const agent = new Agent({
         initialState: {
-            systemPrompt: SYSTEM_PROMPT,
+            systemPrompt: options.instructorInstructions
+                ? `${SYSTEM_PROMPT}\n\nInstructor guidance for this account:\n${options.instructorInstructions}`
+                : SYSTEM_PROMPT,
             model,
         },
         toolExecution: 'sequential',

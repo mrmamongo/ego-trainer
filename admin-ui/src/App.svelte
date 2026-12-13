@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { getToken, setToken, me, type AuthResponse, type CatalogTaskDTO } from './api';
+  import { getToken, setToken, me, resumeCabinetSession, type AuthResponse, type CatalogTaskDTO } from './api';
   import { getSettings, type SettingsSnapshot, type SettingsDraft, type TaskDraft } from './consoleApi';
   import Icon from './lib/Icon.svelte';
   import Login from './components/Login.svelte'; import Overview from './components/Overview.svelte';
@@ -14,7 +14,7 @@
   let loggedIn = $state(false); let sessionSeen = $state(false); let checking = $state(true);
   let userRole = $state(''); let username = $state(''); let userId = $state(''); let authError = $state('');
   let serviceName = $state('Cogito'); let version = $state(''); let dirty = $state(false); let workBusy = $state(false);
-  let selectedStudent = $state<{ id: string; username: string } | null>(null);
+  let selectedStudent = $state<{ id: string; username: string; role: string } | null>(null);
   let selectedTask = $state<Pick<CatalogTaskDTO, 'id' | 'task_id'> | null>(null);
   let settingsDraft = $state<SettingsDraft | null>(null); let taskDraft = $state<TaskDraft | null>(null);
   const isAdmin = $derived(userRole === 'admin');
@@ -27,8 +27,24 @@
     if (userRole !== 'admin' && (view === 'settings' || view === 'assistant' || view === 'student-ai')) view = 'overview';
     void brand();
   }
-  async function restoreSession() { try { if (getToken()) accept(await me()); } catch { setToken(null); } finally { checking = false; } }
-  function handleLogin(data: AuthResponse) { if (data.role !== 'student') setToken(data.access_token); accept(data); }
+  const fromCabinet = new URLSearchParams(location.search).get('from') === 'student';
+  async function restoreSession() {
+    try {
+      if (fromCabinet) {
+        const user = await resumeCabinetSession();
+        if (user) accept(user);
+      } else if (getToken()) accept(await me());
+    } catch {
+      if (!fromCabinet) setToken(null);
+    } finally { checking = false; }
+  }
+  function handleLogin(data: AuthResponse) {
+    if (data.role !== 'student') {
+      setToken(data.access_token);
+      history.replaceState(null, '', '/panel' + location.hash);
+    }
+    accept(data);
+  }
   function navTo(next: View): boolean {
     if (workBusy) return false;
     if (next === view) return true;
@@ -36,7 +52,7 @@
     dirty = false; view = next; selectedStudent = null; selectedTask = null; settingsDraft = null; taskDraft = null;
     history.replaceState(null, '', '#' + next); return true;
   }
-  function logout() { if (workBusy || (dirty && !confirm('Есть несохранённые изменения. Выйти и отбросить их?'))) return; dirty = false; selectedTask = null; selectedStudent = null; taskDraft = null; settingsDraft = null; view = 'overview'; history.replaceState(null, '', '#overview'); setToken(null); loggedIn = false; sessionSeen = false; userRole = ''; username = ''; userId = ''; }
+  function logout() { if (workBusy || (dirty && !confirm('Есть несохранённые изменения. Выйти и отбросить их?'))) return; dirty = false; selectedTask = null; selectedStudent = null; taskDraft = null; settingsDraft = null; view = 'overview'; history.replaceState(null, '', '/panel#overview'); setToken(null); loggedIn = false; sessionSeen = false; userRole = ''; username = ''; userId = ''; }
   function reviewSettings(draft: SettingsDraft) { if (navTo('settings')) settingsDraft = draft; }
   function reviewTask(draft: TaskDraft) { if (view === 'catalog' || navTo('catalog')) { selectedTask = { id: draft.task_id, task_id: draft.task_id }; taskDraft = draft; } }
   function sessionExpired() { if (loggedIn) { loggedIn = false; authError = 'Сессия истекла. Войди снова — открытый черновик сохранён в этой вкладке.'; } }
@@ -44,8 +60,9 @@
     void restoreSession();
     const beforeUnload = (e: BeforeUnloadEvent) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } };
     const hashChange = () => { const next = location.hash.slice(1) as View; if (next in titles && !navTo(next)) history.replaceState(null, '', '#' + view); };
-    window.addEventListener('ego:session-expired', sessionExpired); window.addEventListener('beforeunload', beforeUnload); window.addEventListener('hashchange', hashChange);
-    return () => { window.removeEventListener('ego:session-expired', sessionExpired); window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('hashchange', hashChange); };
+    const storageChange = () => { if (loggedIn && !getToken()) sessionExpired(); };
+    window.addEventListener('ego:session-expired', sessionExpired); window.addEventListener('beforeunload', beforeUnload); window.addEventListener('hashchange', hashChange); window.addEventListener('storage', storageChange);
+    return () => { window.removeEventListener('ego:session-expired', sessionExpired); window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('hashchange', hashChange); window.removeEventListener('storage', storageChange); };
   });
 </script>
 
@@ -64,7 +81,7 @@
     <section class="workspace" class:editor-mode={view === 'catalog'}><header class="page-header"><div><p class="eyebrow">{serviceName}</p><h1>{selectedTask ? `Редактор · ${selectedTask.task_id}` : selectedStudent ? `Прогресс: ${selectedStudent.username}` : titles[view]}</h1></div><div class="header-status">{#if dirty}<span class="admin-badge warning">Несохранённые изменения</span>{:else}<span class="admin-badge">{isAdmin ? 'Администратор' : 'Наставник'}</span>{/if}</div></header>
       <div class="page-body" class:editor-page={view === 'catalog'}>
         {#if view === 'overview'}<Overview {isAdmin} onNavigate={(next) => { navTo(next); }} />
-        {:else if view === 'students'}{#if selectedStudent}<StudentDetail studentId={selectedStudent.id} username={selectedStudent.username} {userRole} onBack={() => { selectedStudent = null; }} />{:else}<StudentList {userRole} onSelect={(id, name) => { selectedStudent = { id, username: name }; }} />{/if}
+        {:else if view === 'students'}{#if selectedStudent}<StudentDetail studentId={selectedStudent.id} username={selectedStudent.username} studentRole={selectedStudent.role} {userRole} onBack={() => { selectedStudent = null; }} />{:else}<StudentList {userRole} onSelect={(id, username, role) => { selectedStudent = { id, username, role }; }} />{/if}
         {:else if view === 'catalog'}<StudioWorkspace role={userRole} initialTaskId={taskDraft?.task_id || ''} draft={taskDraft} onSettings={() => navTo('settings')} onReviewSettings={reviewSettings} onBusyChange={(value) => { workBusy = value; }} onDirtyChange={(value) => { dirty = value; }} onActiveTask={(id, label) => { selectedTask = id ? { id, task_id: label } : null; }} />
         {:else if view === 'student-ai' && isAdmin}<AISettings onBusyChange={(value) => { workBusy = value; }} onDirtyChange={(value) => { dirty = value; }} />
         {:else if view === 'settings' && isAdmin}<Settings draft={settingsDraft} onBusyChange={(value) => { workBusy = value; }} onDirtyChange={(value) => { dirty = value; }} onSaved={saved} />

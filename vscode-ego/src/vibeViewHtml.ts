@@ -239,15 +239,18 @@ export function renderVibeViewHtml(): string {
       for (const button of attachments.querySelectorAll('button')) button.disabled = busy;
       model.title = model.value;
       prompt.disabled = !available;
-      autoReadInput.disabled = !available;
-      autoReadInput.checked = autoRead;
+      const requireReadApproval = access?.agent_policy?.require_read_approval === true;
+      const allowEdits = access?.agent_policy?.allow_edits !== false;
+      autoReadInput.disabled = !available || requireReadApproval;
+      autoReadInput.checked = autoRead && !requireReadApproval;
+      if (!allowEdits) mode = 'plan';
       send.disabled = busy || !available || !model.value || !prompt.value.trim();
       byId('run-row').hidden = !busy;
       refresh.disabled = busy || refreshing;
       reset.disabled = !busy && !task && !messages.childElementCount && taskChecklist.hidden;
       byId('empty').hidden = !!task || !!messages.childElementCount || !available;
       for (const button of modes) {
-        button.disabled = busy;
+        button.disabled = busy || (!allowEdits && button.dataset.mode === 'edit');
         button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
       }
       for (const row of pendingRows) {

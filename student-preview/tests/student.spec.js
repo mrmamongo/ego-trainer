@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 
 const tasks = [
   { id: 'V01', task_id: 'V01', title: 'Первая переменная', block: 'variables', slug: 'v01', level: 'start', version: '1.0.0', project_id: 'python', project_name: 'Python с нуля', project_order: 0, folder_id: 'variables', folder_name: 'Переменные', folder_order: 0, theory: ['v-assignment'] },
@@ -275,7 +276,7 @@ for (const role of ['student', 'mentor', 'admin']) {
     const panel = page.getByRole('link', { name: 'Админка', exact: true });
     if (role === 'admin') {
       await expect(panel).toBeVisible();
-      await expect(panel).toHaveAttribute('href', '/panel');
+      await expect(panel).toHaveAttribute('href', '/panel?from=student');
       await page.setViewportSize({ width: 320, height: 780 });
       await expect(panel).toBeVisible();
       await expectNoOverflow(page);
@@ -287,6 +288,58 @@ for (const role of ['student', 'mentor', 'admin']) {
     await expect(panel).toHaveCount(0);
   });
 }
+
+test('the cabinet session opens the panel and saves agent settings for a student', async ({ page }) => {
+  const errors = await mockApi(page, { role: 'admin' });
+  const shell = await readFile(new URL('../../ego_server/static/admin.html', import.meta.url), 'utf8');
+  const modelAccess = {
+    configured: true, enabled: true, models: ['mock/small'], model_options: ['mock/small', 'mock/large'],
+    token_limit: 100, tokens_used: 15, window: '24h',
+  };
+  const agentBehavior = {
+    instructions: '', require_read_approval: false, allow_edits: true, allow_skills: true, allow_docs_mcp: true,
+  };
+  await page.route('**/panel?from=student', route => route.fulfill({ body: shell, contentType: 'text/html; charset=utf-8' }));
+  await page.route('**/auth/panel-session', route => {
+    expect(route.request().headers().authorization).toBe('Bearer test-token');
+    return route.fulfill({ json: { user_id: 'egor', username: 'Егор', role: 'admin' } });
+  });
+  await page.route('**/admin/students', route => route.fulfill({ json: [{
+    student_id: 'lena', username: 'Лена', role: 'student',
+    tasks_total: 0, tasks_passed: 0, tasks_partial: 0, tasks_failed: 0,
+  }] }));
+  await page.route('**/progress/lena', route => route.fulfill({ json: [] }));
+  await page.route('**/admin/vibe/students/lena/access', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: modelAccess });
+    const body = route.request().postDataJSON();
+    expect(body).toEqual({ enabled: true, models: ['mock/small', 'mock/large'], token_limit: 200 });
+    return route.fulfill({ json: { ...modelAccess, ...body } });
+  });
+  await page.route('**/admin/vibe/students/lena/behavior', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: agentBehavior });
+    const body = route.request().postDataJSON();
+    expect(body).toEqual({ ...agentBehavior, require_read_approval: true, instructions: 'Сначала объясни план.' });
+    return route.fulfill({ json: body });
+  });
+
+  await signIn(page);
+  await page.goto('/student');
+  await page.getByRole('link', { name: 'Админка', exact: true }).click();
+  await expect(page).toHaveURL(/\/panel\?from=student$/);
+  await expect(page.getByRole('button', { name: 'Войти через Forgejo' })).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem('ego_admin_token'))).toBeNull();
+  await page.getByRole('button', { name: 'Пользователи' }).click();
+  await page.getByRole('button', { name: 'Лена', exact: true }).click();
+  await page.getByLabel('Общий лимит токенов').fill('200');
+  await page.getByRole('checkbox', { name: 'mock/large' }).check();
+  await page.getByRole('button', { name: 'Сохранить доступ' }).click();
+  await expect(page.getByText('Доступ обновлён.')).toBeVisible();
+  await page.getByLabel('Инструкции для агента').fill('Сначала объясни план.');
+  await page.getByRole('checkbox', { name: 'Запрашивать разрешение на чтение файлов' }).check();
+  await page.getByRole('button', { name: 'Сохранить поведение' }).click();
+  await expect(page.getByText('Настройки агента сохранены.')).toBeVisible();
+  expect(errors).toEqual([]);
+});
 
 test('guest can sign in on a direct task link and stays on that task', async ({ page }) => {
   await mockApi(page);

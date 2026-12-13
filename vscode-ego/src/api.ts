@@ -140,6 +140,14 @@ const AUTH_UNAUTHORIZED: Record<string, string> = {
     '/auth/editor/exchange': 'Сервер не подтвердил вход из браузера. Начни вход заново.',
 };
 
+export interface VibeAgentPolicy {
+    instructions: string;
+    require_read_approval: boolean;
+    allow_edits: boolean;
+    allow_skills: boolean;
+    allow_docs_mcp: boolean;
+}
+
 export interface VibeAccess {
     enabled: boolean;
     granted: boolean;
@@ -148,6 +156,7 @@ export interface VibeAccess {
     token_limit: number | null;
     tokens_used: number | null;
     window_hours: number | null;
+    agent_policy?: VibeAgentPolicy;
 }
 
 export class EgoApi {

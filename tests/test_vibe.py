@@ -8,7 +8,7 @@ from ego_server import config
 from ego_server.auth import create_token
 from ego_server.db import get_connection
 from ego_server.main import app
-from ego_server.routers import vibe
+from ego_server.routers import vibe, vibe_admin
 
 
 class BifrostMock:
@@ -17,25 +17,25 @@ class BifrostMock:
         self.created = 0
         self.raced = False
         self.failed = False
+        self.last_update = None
 
     def handle(self, request):
         if self.failed:
             return httpx.Response(500, json={"error": "private provider details"})
         if request.method == "POST":
             body = json.loads(request.content)
-            assert body["provider_configs"] == [
-                {
-                    "provider": "mock",
-                    "allowed_models": ["mock-small", "mock-large"],
-                    "key_ids": ["provider-key-id"],
-                },
-            ]
-            assert body["rate_limit"] == {"token_max_limit": 100, "token_reset_duration": "24h"}
             self.created += 1
             self.key = {"id": "vk-id", "value": "sk-bf-test", **body}
             self.key["rate_limit"]["token_current_usage"] = 0
             if self.raced:
                 return httpx.Response(409)
+            return httpx.Response(200, json={"virtual_key": self.key})
+        if request.method == "PUT":
+            assert request.url.path.endswith("/vk-id")
+            self.last_update = json.loads(request.content)
+            if rate := self.last_update.get("rate_limit"):
+                self.key["rate_limit"].update(rate)
+            self.key.update({k: v for k, v in self.last_update.items() if k != "rate_limit"})
             return httpx.Response(200, json={"virtual_key": self.key})
         if request.url.path.endswith("/vk-id"):
             return httpx.Response(200, json={"virtual_key": self.key})
@@ -76,6 +76,7 @@ def pilot(tmp_path, monkeypatch):
             transport=httpx.MockTransport(gateway.handle),
         ),
     )
+    monkeypatch.setattr(vibe_admin, "open_management_client", vibe.open_management_client)
     with TestClient(app) as client:
         connection = get_connection()
         try:
@@ -86,6 +87,7 @@ def pilot(tmp_path, monkeypatch):
                     ("approved", "approved", "student"),
                     ("other", "other", "student"),
                     ("mentor", "mentor", "mentor"),
+                    ("admin", "admin", "admin"),
                 ],
             )
             connection.commit()
@@ -123,6 +125,11 @@ def test_key_is_reused_and_access_only_returns_usage(pilot, raced):
         assert response.json() == {"api_key": "sk-bf-test"}
         assert response.headers["cache-control"] == "no-store"
     assert gateway.created == 1
+    assert gateway.key["provider_configs"] == [{
+        "provider": "mock", "allowed_models": ["mock-small", "mock-large"],
+        "key_ids": ["provider-key-id"],
+    }]
+    assert gateway.key["rate_limit"]["token_max_limit"] == 100
     gateway.key["rate_limit"]["token_current_usage"] = 42
     after = client.get("/vibe/access", headers=headers)
     assert after.json()["has_key"]
@@ -130,6 +137,58 @@ def test_key_is_reused_and_access_only_returns_usage(pilot, raced):
     assert after.json()["token_limit"] == 100
     assert after.json()["window_hours"] == 24
     assert "sk-b" not in after.text
+
+
+def test_admin_limits_a_new_grant_and_updates_the_same_virtual_key(pilot):
+    client, gateway = pilot
+    path = "/admin/vibe/students/other/access"
+    admin, student = _auth("admin"), _auth("other")
+    body = {"enabled": True, "models": ["mock/mock-large"], "token_limit": 800}
+    assert client.get(path, headers=student).status_code == 403
+    assert client.put(path, headers=_auth("mentor"), json=body).status_code == 403
+    assert client.put(path, headers=admin, json={**body, "models": ["mock/*"]}).status_code == 422
+    assert not client.get("/vibe/access", headers=student).json()["granted"]
+    granted = client.put(path, headers=admin, json=body)
+    assert granted.status_code == 200 and "sk-bf-" not in granted.text
+    assert granted.json()["models"] == ["mock/mock-large"]
+    assert client.post("/vibe/key", headers=student).json() == {"api_key": "sk-bf-test"}
+
+    gateway.key["rate_limit"]["token_current_usage"] = 42
+    gateway.key["provider_configs"][0]["id"] = 15
+    updated = client.put(path, headers=admin, json={**body, "token_limit": 500})
+    assert updated.status_code == 200
+    assert updated.json()["tokens_used"] == 42
+    assert gateway.created == 1 and gateway.key["id"] == "vk-id"
+    assert gateway.last_update["provider_configs"] == [{
+        "id": 15, "provider": "mock", "allowed_models": ["mock-large"],
+        "key_ids": ["provider-key-id"],
+    }]
+    assert client.put(path, headers=admin, json={"enabled": False}).status_code == 200
+    assert gateway.last_update == {"is_active": False}
+    assert not client.get("/vibe/access", headers=student).json()["granted"]
+    assert client.post("/vibe/key", headers=student).status_code == 403
+
+
+def test_admin_can_revoke_an_env_grant_before_key_issuance(pilot):
+    client, gateway = pilot
+    path = "/admin/vibe/students/approved/access"
+    assert client.put(path, headers=_auth("admin"), json={"enabled": False}).status_code == 200
+    assert gateway.created == 1 and gateway.key["is_active"] is False
+    assert client.post("/vibe/key", headers=_auth("approved")).status_code == 403
+
+
+def test_agent_behavior_is_private_and_available_without_bifrost(pilot, monkeypatch):
+    client, _ = pilot
+    monkeypatch.setattr(config.settings, "vibe", None)
+    path = "/admin/vibe/students/approved/behavior"
+    body = {"instructions": "Сначала объясни критерии.", "require_read_approval": True,
+            "allow_edits": False, "allow_skills": False, "allow_docs_mcp": False}
+    assert client.put(path, headers=_auth("approved"), json=body).status_code == 403
+    assert client.put(path, headers=_auth("admin"), json=body).json() == body
+    access = client.get("/vibe/access", headers=_auth("approved")).json()
+    assert not access["enabled"] and access["agent_policy"] == body
+    other = client.get("/vibe/access", headers=_auth("other")).json()
+    assert other["agent_policy"]["instructions"] == "" and other["agent_policy"]["allow_edits"]
 
 
 def test_revoked_key_is_not_recreated_and_other_keys_are_not_revealed(pilot):

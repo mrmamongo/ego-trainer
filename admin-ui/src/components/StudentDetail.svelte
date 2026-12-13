@@ -2,11 +2,12 @@
 	import { onMount } from 'svelte';
 	import { getStudentProgress, type ProgressRow } from '../api';
 	import AIStudent from './AIStudent.svelte';
+	import StudentAgent from './StudentAgent.svelte';
 	import Button from '../lib/components/ui/button/Button.svelte';
 	import Icon from '../lib/Icon.svelte';
 	import { relativeTime, dateTime } from '../lib/format';
 
-	let { studentId, username, userRole = '', onBack }: { studentId: string; username: string; userRole?: string; onBack: () => void } = $props();
+	let { studentId, username, studentRole, userRole = '', onBack }: { studentId: string; username: string; studentRole: string; userRole?: string; onBack: () => void } = $props();
 
 	let progress = $state<ProgressRow[]>([]);
 	let loading = $state(true);
@@ -40,6 +41,7 @@
     {#each progress as row (row.task_id + row.version)}<tr><td><strong>{row.task_id}</strong><small class="version">Версия {row.version}</small></td><td><span class="admin-badge" class:success={row.status === 'passed'} class:warning={row.status === 'partial'} class:danger={!['passed', 'partial'].includes(row.status)}>{statusLabel(row.status)}</span></td><td class="num">{row.passed_tests} / {row.total_tests}</td><td class="num">{row.attempts}</td><td class="activity" title={dateTime(row.last_run_at)}>{relativeTime(row.last_run_at)}</td></tr>{/each}
   </tbody></table></div>{/if}
   {#if userRole === 'admin'}<AIStudent {studentId} />{/if}
+  {#if userRole === 'admin' && studentRole === 'student'}<StudentAgent {studentId} />{/if}
 </section>
 
 <style>

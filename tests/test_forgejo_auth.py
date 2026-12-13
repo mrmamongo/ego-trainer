@@ -110,6 +110,31 @@ def execute(db_fn):
         conn.close()
 
 
+def test_panel_reuses_forgejo_admin_session_and_checks_current_role(setup):
+    client, settings, _, _ = setup
+    result = finish(client, *begin(client))
+    user_id = result["user_id"]
+    forgejo_headers = {"Authorization": "Bearer " + result["access_token"]}
+    assert client.get("/auth/panel-session").status_code == 401
+    assert client.get("/auth/panel-session", headers=forgejo_headers).status_code == 403
+
+    execute(lambda conn: conn.execute("UPDATE students SET role='admin' WHERE id=?", (user_id,)))
+    session = client.get("/auth/panel-session", headers=forgejo_headers)
+    assert session.status_code == 200
+    assert session.headers["cache-control"] == "no-store"
+    assert session.json() == {"user_id": user_id, "username": "alice", "role": "admin"}
+
+    legacy = auth.create_token(user_id=user_id, username="alice", role="admin")
+    legacy_headers = {"Authorization": f"Bearer {legacy}"}
+    assert client.get("/auth/panel-session", headers=legacy_headers).status_code == 403
+    settings.local_auth_enabled = False
+    assert client.get("/auth/panel-session", headers=legacy_headers).status_code == 200
+    password = auth.create_token(user_id=user_id, username="alice", role="admin", auth_method="password")
+    assert client.get("/auth/panel-session", headers={"Authorization": f"Bearer {password}"}).status_code == 403
+    execute(lambda conn: conn.execute("UPDATE students SET role='mentor' WHERE id=?", (user_id,)))
+    assert client.get("/auth/panel-session", headers=forgejo_headers).status_code == 403
+
+
 def test_login_student_token_and_no_provider_credentials_persisted(setup):
     client, settings, _, calls = setup
     settings.local_auth_enabled = False

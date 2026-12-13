@@ -321,6 +321,7 @@ async def exchange(body: ExchangeRequest, db: DbDep):
         username=user["username"],
         role=user["role"],
         expires_in_seconds=load_settings(db).session_minutes * 60,
+        auth_method="forgejo",
     )
     return JSONResponse(
         TokenResponse(

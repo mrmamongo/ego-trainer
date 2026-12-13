@@ -7,7 +7,7 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ego_server.config import VibeSettings
+from ego_server.config import VibeProvider, VibeSettings
 
 
 _KEYS = "/api/governance/virtual-keys"
@@ -25,11 +25,16 @@ class KeyRateLimit(BaseModel):
     token_current_usage: int | None = None
     token_max_limit: int | None = None
     token_reset_duration: str | None = None
+    request_max_limit: int | None = None
+    request_reset_duration: str | None = None
 
 
 class KeyProvider(BaseModel):
+    id: int | None = None
     provider: str
     allowed_models: list[str] | None = None
+    blacklisted_models: list[str] | None = None
+    weight: float | None = None
 
 
 class VirtualKey(BaseModel):
@@ -42,6 +47,20 @@ class VirtualKey(BaseModel):
     metadata: dict[str, str] | None = None
     rate_limit: KeyRateLimit | None = None
     provider_configs: list[KeyProvider] | None = None
+
+
+def configured_models(config: VibeSettings) -> list[str]:
+    return [
+        f"{name}/{model}" for name, provider in config.providers.items()
+        for model in provider.allowed_models
+    ]
+
+
+def key_models(key: VirtualKey) -> list[str]:
+    return [
+        f"{item.provider}/{model}" for item in key.provider_configs or []
+        for model in item.allowed_models or [] if model not in (item.blacklisted_models or [])
+    ]
 
 
 def open_management_client(config: VibeSettings) -> httpx.Client:
@@ -84,28 +103,50 @@ class StudentKeys:
             raise GatewayError("Duplicate virtual keys")
         return self._owned(matches[0]) if matches else None
 
-    def get_or_create(self, token_limit: int) -> VirtualKey:
+    def _create(self, fields: dict) -> VirtualKey:
+        result = self._request(
+            "POST", _KEYS, json={"name": self.name, "metadata": self.metadata, **fields}
+        )
+        return self._owned(result.get("virtual_key"))
+
+    def _access_fields(
+        self, token_limit: int, providers: dict[str, VibeProvider], key: VirtualKey | None = None,
+    ) -> dict:
+        existing = {item.provider: item for item in (key.provider_configs or [])} if key else {}
+        provider_configs = []
+        for name, provider in providers.items():
+            item = {"provider": name, **provider.model_dump()}
+            if previous := existing.get(name):
+                item.update(previous.model_dump(
+                    include={"id", "blacklisted_models", "weight"}, exclude_none=True,
+                ))
+            provider_configs.append(item)
+        rate = key.rate_limit if key else None
+        duration = rate.token_reset_duration if rate else None
+        request_limits = rate.model_dump(
+            include={"request_max_limit", "request_reset_duration"}, exclude_none=True,
+        ) if rate else {}
+        return {
+            "allow_all_providers": False,
+            "provider_configs": provider_configs,
+            "rate_limit": {
+                **request_limits,
+                "token_max_limit": token_limit,
+                "token_reset_duration": duration or f"{self.config.window_hours}h",
+            },
+        }
+
+    def get_or_create(self, token_limit: int | None) -> VirtualKey | None:
         key = self.find()
         if key is not None:
             return self._get(key.id)
+        if token_limit is None:
+            return None
         try:
-            result = self._request(
-                "POST",
-                _KEYS,
-                json={
-                    "name": self.name,
-                    "is_active": True,
-                    "metadata": self.metadata,
-                    "provider_configs": [
-                        {"provider": name, **provider.model_dump()}
-                        for name, provider in self.config.providers.items()
-                    ],
-                    "rate_limit": {
-                        "token_max_limit": token_limit,
-                        "token_reset_duration": f"{self.config.window_hours}h",
-                    },
-                },
-            )
+            return self._create({
+                "is_active": True,
+                **self._access_fields(token_limit, self.config.providers),
+            })
         except _DuplicateKey:
             # Bifrost enforces unique names. Concurrent requests can claim the
             # same key but cannot provision a second quota for the same account.
@@ -113,6 +154,32 @@ class StudentKeys:
             if key is None:
                 raise GatewayError("Virtual key could not be reconciled") from None
             return self._get(key.id)
+
+    def save_access(
+        self, *, enabled: bool, token_limit: int | None, providers: dict[str, VibeProvider],
+    ) -> VirtualKey | None:
+        key = self.find()
+        if key is None:
+            if token_limit is None:
+                return None
+            # Persist explicit denial even for an environment grant that has never issued a key.
+            try:
+                return self._create({
+                    "is_active": enabled,
+                    **self._access_fields(token_limit, providers),
+                })
+            except _DuplicateKey:
+                key = self.find()
+                if key is None:
+                    raise GatewayError("Virtual key could not be reconciled") from None
+
+        fields: dict = {"is_active": enabled}
+        if enabled:
+            if token_limit is None:
+                raise GatewayError("Token limit is required")
+            fields.update(self._access_fields(token_limit, providers, key))
+        # Keep the existing key and accounting window. A disable changes only its active flag.
+        result = self._request("PUT", f"{_KEYS}/{quote(key.id, safe='')}", json=fields)
         return self._owned(result.get("virtual_key"))
 
     def _get(self, key_id: str) -> VirtualKey:

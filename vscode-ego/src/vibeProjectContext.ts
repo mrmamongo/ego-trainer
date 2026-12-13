@@ -170,9 +170,12 @@ async function discoverSkills(root: string): Promise<VibeSkill[]> {
     return [...skills.values()];
 }
 
-export async function readVibeProjectContext(root: string, activeFile?: string): Promise<VibeProjectContext> {
+export async function readVibeProjectContext(root: string, activeFile?: string, includeSkills = true): Promise<VibeProjectContext> {
     const workspace = await trustedRoot(root);
-    const [instructions, skills] = await Promise.all([readInstructions(workspace, activeFile), discoverSkills(workspace)]);
+    const [instructions, skills] = await Promise.all([
+        readInstructions(workspace, activeFile),
+        includeSkills ? discoverSkills(workspace) : [],
+    ]);
     return { instructions, skills };
 }
 

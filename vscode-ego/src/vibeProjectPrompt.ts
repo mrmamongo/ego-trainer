@@ -10,9 +10,10 @@ export async function prepareVibeProjectPrompt(
     root: string,
     project: VibeProjectContext,
     input: string,
+    advertiseSkills = true,
 ): Promise<{ prompt: string; guidance?: string }> {
     const segments = project.instructions.map(file => `${file.path}\n${file.text}`);
-    const catalog = project.skills.filter(skill => !skill.disableModelInvocation);
+    const catalog = advertiseSkills ? project.skills.filter(skill => !skill.disableModelInvocation) : [];
     if (catalog.length) {
         segments.push([
             'Available project skills. Use load_skill with the exact name when its description fits the request.',

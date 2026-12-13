@@ -36,6 +36,7 @@ from ego_server.routers import (
     run as run_router,
     tasks,
     vibe,
+    vibe_admin,
     vibe_inference,
 )
 from ego_server.static_pages import static_page_response
@@ -88,6 +89,7 @@ app.include_router(check.router, prefix="/check", tags=["check"])
 app.include_router(run_router.router, prefix="/run", tags=["run"])
 app.include_router(ai_router.router, prefix="/ai", tags=["ai"])
 app.include_router(vibe.router, prefix="/vibe", tags=["vibe"])
+app.include_router(vibe_admin.router, prefix="/admin/vibe", tags=["vibe-admin"])
 app.include_router(vibe_inference.router, prefix=VIBE_INFERENCE_PREFIX, tags=["vibe"])
 app.include_router(ai_router.admin_router, prefix="/admin/ai", tags=["ai-admin"])
 app.include_router(admin_router.router, prefix="/admin", tags=["admin"])

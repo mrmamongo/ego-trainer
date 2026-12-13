@@ -103,14 +103,18 @@ export interface CatalogDTO {
 }
 
 let _token: string | null = null;
+let cabinetSession = false;
+const CABINET_TOKEN = 'ego_student_token';
 
 export function setToken(token: string | null): void {
+	cabinetSession = false;
 	_token = token;
 	if (token) localStorage.setItem('ego_admin_token', token);
 	else localStorage.removeItem('ego_admin_token');
 }
 
 export function getToken(): string | null {
+	if (cabinetSession) return localStorage.getItem(CABINET_TOKEN) === _token ? _token : null;
 	return _token || localStorage.getItem('ego_admin_token');
 }
 
@@ -169,6 +173,20 @@ export async function me(): Promise<MeResponse> {
 	return request<MeResponse>('GET', '/auth/me');
 }
 
+export async function resumeCabinetSession(): Promise<MeResponse | null> {
+	const token = localStorage.getItem(CABINET_TOKEN);
+	if (!token) return null;
+	const response = await fetch('/auth/panel-session', {
+		headers: { Authorization: `Bearer ${token}` }, cache: 'no-store', redirect: 'error',
+	});
+	if (!response.ok) return null;
+	const user: MeResponse = await response.json();
+	if (user.role !== 'admin' || token !== localStorage.getItem(CABINET_TOKEN)) return null;
+	_token = token;
+	cabinetSession = true;
+	return user;
+}
+
 export async function login(username: string, password: string): Promise<AuthResponse> {
 	return request<AuthResponse>('POST', '/auth/login', { username, password });
 }
@@ -181,6 +199,34 @@ export async function listStudents(): Promise<StudentSummary[]> {
 
 export async function getStudentProgress(studentId: string): Promise<ProgressRow[]> {
 	return request<ProgressRow[]>('GET', `/progress/${studentId}`);
+}
+
+export interface AgentBehavior {
+	instructions: string;
+	require_read_approval: boolean;
+	allow_edits: boolean;
+	allow_skills: boolean;
+	allow_docs_mcp: boolean;
+}
+
+export interface AgentAccess {
+	configured: boolean;
+	enabled: boolean;
+	models: string[];
+	model_options: string[];
+	token_limit: number | null;
+	tokens_used: number | null;
+	window: string | null;
+}
+
+type AgentAccessUpdate = { enabled: false } | { enabled: true; models: string[]; token_limit: number };
+
+export function studentAgentAccess(studentId: string, body?: AgentAccessUpdate): Promise<AgentAccess> {
+	return request<AgentAccess>(body ? 'PUT' : 'GET', `/admin/vibe/students/${encodeURIComponent(studentId)}/access`, body);
+}
+
+export function studentAgentBehavior(studentId: string, body?: AgentBehavior): Promise<AgentBehavior> {
+	return request<AgentBehavior>(body ? 'PUT' : 'GET', `/admin/vibe/students/${encodeURIComponent(studentId)}/behavior`, body);
 }
 
 export async function createUser(username: string, password: string, role: string): Promise<unknown> {

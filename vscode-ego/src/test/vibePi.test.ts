@@ -87,6 +87,7 @@ test('Pi uses per-turn project guidance and retains checklist tools in Plan mode
     };
     const session = await createPiVibeSession({
         apiKey: 'mock-student-key', baseUrl: 'https://bifrost.invalid/v1', model: 'mock/model',
+        instructorInstructions: 'Explain the acceptance criteria first.',
         onText: () => {}, onToolEvent: event => events.push(event),
         tools: ['list_tasks', 'update_tasks', 'load_skill', 'write_file'].map(name => ({
             name, description: name, parameters: { type: 'object' }, execute: async () => '',
@@ -96,6 +97,8 @@ test('Pi uses per-turn project guidance and retains checklist tools in Plan mode
         await session.prompt('First.', 'plan', 'AGENTS.md first context');
         await session.prompt('Second.', 'plan', 'AGENTS.md updated context');
         assert.deepEqual(requests[0].tools.map(tool => tool.function.name), ['list_tasks', 'update_tasks', 'load_skill']);
+        assert.ok(requests.every(request => request.messages.some(message =>
+            message.role === 'system' && message.content.includes('Explain the acceptance criteria first.'))));
         assert.ok(requests[0].messages.some(message => message.role === 'user' && message.content === 'AGENTS.md first context'));
         assert.ok(requests[1].messages.some(message => message.role === 'user' && message.content === 'AGENTS.md updated context'));
         assert.ok(!requests[1].messages.some(message => message.content === 'AGENTS.md first context'));

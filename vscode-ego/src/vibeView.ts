@@ -1,4 +1,5 @@
 import type { Disposable, Webview, WebviewView, WebviewViewProvider } from 'vscode';
+import type { VibeAgentPolicy } from './api';
 import type { VibeAttachment, VibeContextKind } from './vibeContext';
 import type { VibeSavedChat, VibeSavedEntry } from './vibeHistory';
 import { renderVibeMarkdown } from './vibeMarkdown';
@@ -21,6 +22,7 @@ interface VibeViewAccess {
     token_limit: number | null;
     tokens_used: number | null;
     window_hours: number | null;
+    agent_policy?: Pick<VibeAgentPolicy, 'allow_edits' | 'require_read_approval'>;
 }
 
 interface VibeViewCallbacks {
@@ -91,6 +93,10 @@ export class VibeViewProvider implements WebviewViewProvider, Disposable {
             token_limit: access.token_limit,
             tokens_used: access.tokens_used,
             window_hours: access.window_hours,
+            ...(access.agent_policy ? { agent_policy: {
+                allow_edits: access.agent_policy.allow_edits,
+                require_read_approval: access.agent_policy.require_read_approval,
+            } } : {}),
         } : null;
         this.accessMessage = message ?? (access ? '' : 'Проверяю доступ…');
         this.post({ type: 'access', access: this.access, message: this.accessMessage });

@@ -7,9 +7,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Response, status
 
-from ego_server import config
+from ego_server import config, forgejo
 from ego_server.auth import create_token, generate_user_id, hash_password, verify_password
 from ego_server.deps import DbDep, TokenDep
 from ego_server.models import LoginRequest, MeResponse, RegisterRequest, TokenResponse
@@ -38,6 +38,7 @@ async def login(body: LoginRequest, db: DbDep) -> TokenResponse:
         username=row["username"],
         role=row["role"],
         expires_in_seconds=load_settings(db).session_minutes * 60,
+        auth_method="password",
     )
     return TokenResponse(
         access_token=token,
@@ -84,6 +85,7 @@ async def register(body: RegisterRequest, db: DbDep) -> TokenResponse:
         username=body.username,
         role=role,
         expires_in_seconds=service_config.session_minutes * 60,
+        auth_method="password",
     )
     return TokenResponse(
         access_token=token,
@@ -101,6 +103,28 @@ async def me(token: TokenDep) -> MeResponse:
         username=token["username"],
         role=token["role"],
     )
+
+
+@router.get("/panel-session", response_model=MeResponse)
+async def panel_session(token: TokenDep, db: DbDep, response: Response) -> MeResponse:
+    """Verify the current cabinet's Forgejo administrator before reuse."""
+    if token["role"] != "admin":
+        raise HTTPException(403, "Требуется роль администратора")
+    method = token.get("auth_method")
+    if method != "forgejo" and (method is not None or config.settings.local_auth_enabled):
+        raise HTTPException(403, "Войди в кабинет через Forgejo")
+
+    # Existing tokens have no auth_method. Accept those only on Forgejo-only
+    # deployments, and require the account's current link to the configured issuer.
+    issuer, _, _ = forgejo.provider_config()
+    identity = db.execute(
+        "SELECT 1 FROM external_identities WHERE issuer=? AND user_id=?",
+        (issuer, token["sub"]),
+    ).fetchone()
+    if identity is None:
+        raise HTTPException(403, "Учётная запись не связана с Forgejo")
+    response.headers["Cache-Control"] = "no-store"
+    return await me(token)
 
 
 def _now_iso() -> str:

@@ -6,7 +6,7 @@ import { safeVibeUrl } from './vibeAuth';
 import { formatVibeAttachments, inlineVibeContextKinds, pickVibeAttachment, VibeContextError, type VibeAttachment, type VibeContextKind } from './vibeContext';
 import { VibeHistoryStore, type VibeHistoryScope } from './vibeHistory';
 import { createVibeDocsTool } from './vibeMcpDocs';
-import { createPiVibeSession, type PiVibeSession } from './vibePi';
+import { createPiVibeSession, type PiVibeSession, type VibeToolExecution } from './vibePi';
 import { readVibeProjectContext, type VibeProjectContext } from './vibeProjectContext';
 import { loadNamedVibeSkill, prepareVibeProjectPrompt, VibeProjectPromptError } from './vibeProjectPrompt';
 import type { VibeReview } from './vibeReview';
@@ -21,6 +21,7 @@ interface Session {
     baseUrl: string;
     workspacePath: string;
     project: VibeProjectContext;
+    policy: string;
     runtime?: PiVibeSession;
 }
 
@@ -251,35 +252,42 @@ export class VibeController implements vscode.Disposable {
             request.signal.throwIfAborted();
             const attachments = await this.attachmentsFor(text, root, api, request.signal);
             const packedContext = formatVibeAttachments(attachments);
+            const policy = access.agent_policy;
+            const policyKey = JSON.stringify(policy ?? null);
+            const autoSkills = policy?.allow_skills !== false && policy?.require_read_approval !== true;
 
             let session = this.session;
-            if (!session?.runtime || session.model !== model || session.baseUrl !== baseUrl) {
+            if (!session?.runtime || session.model !== model || session.baseUrl !== baseUrl
+                || session.policy !== policyKey) {
                 this.disposeSession();
                 const workspacePath = root;
                 const apiKey = await api.getVibeKey(request.signal);
-                const docsTool = createVibeDocsTool(await api.getDiscovery());
-                const next: Session = { model, baseUrl, workspacePath, project: { instructions: [], skills: [] } };
+                const docsTool = policy?.allow_docs_mcp === false ? undefined : createVibeDocsTool(await api.getDiscovery());
+                const next: Session = {
+                    model, baseUrl, workspacePath, policy: policyKey,
+                    project: { instructions: [], skills: [] },
+                };
                 const reviewEpoch = this.reviewEpoch;
                 const active = () => this.session === next && !!this.run && !this.run.signal.aborted;
                 const runtime = await createPiVibeSession({
-                    baseUrl, apiKey, model,
+                    baseUrl, apiKey, model, instructorInstructions: policy?.instructions,
                     tools: [
                         ...this.workspace.tools(workspacePath, active, {
-                            autoRead: () => this.autoRead,
+                            autoRead: () => policy?.require_read_approval !== true && this.autoRead,
                             onReview: review => {
                                 if (reviewEpoch === this.reviewEpoch) this.showReview(review);
                             },
-                        }),
+                        }).filter(tool => tool.name !== 'write_file' || policy?.allow_edits !== false),
                         ...this.tasks.tools,
                         ...(docsTool ? [docsTool] : []),
-                        {
+                        ...(autoSkills ? [{
                             name: 'load_skill',
                             description: 'Load a named project skill from the available skills catalog.',
                             parameters: {
                                 type: 'object', properties: { name: { type: 'string' } },
                                 required: ['name'], additionalProperties: false,
                             },
-                            async execute(args, execution) {
+                            async execute(args: unknown, execution?: VibeToolExecution) {
                                 execution?.signal?.throwIfAborted();
                                 if (!active() || !vscode.workspace.isTrusted) throw new Error('Сессия вайбкодинга завершена.');
                                 const name = (args as { name?: unknown } | null)?.name;
@@ -288,7 +296,7 @@ export class VibeController implements vscode.Disposable {
                                 execution?.signal?.throwIfAborted();
                                 return result;
                             },
-                        },
+                        }] : []),
                     ],
                     onText: fragment => {
                         if (!active()) return;
@@ -316,9 +324,12 @@ export class VibeController implements vscode.Disposable {
             }
             if (!vscode.workspace.isTrusted) throw new VibeUnavailable('Открой доверенную рабочую папку.');
             const activeUri = vscode.window.activeTextEditor?.document.uri;
-            session.project = await readVibeProjectContext(session.workspacePath, activeUri?.scheme === 'file' ? activeUri.fsPath : undefined);
+            session.project = await readVibeProjectContext(
+                session.workspacePath, activeUri?.scheme === 'file' ? activeUri.fsPath : undefined,
+                policy?.allow_skills !== false,
+            );
             request.signal.throwIfAborted();
-            const turn = await prepareVibeProjectPrompt(session.workspacePath, session.project, text);
+            const turn = await prepareVibeProjectPrompt(session.workspacePath, session.project, text, autoSkills);
             request.signal.throwIfAborted();
             this.lastModel = model;
             this.view.addMessage('user', text, attachments);
@@ -328,7 +339,7 @@ export class VibeController implements vscode.Disposable {
             this.view.addMessage('assistant', '');
             try {
                 const effectivePrompt = packedContext ? `${turn.prompt}\n\n${packedContext}` : turn.prompt;
-                await session.runtime!.prompt(effectivePrompt, mode, turn.guidance);
+                await session.runtime!.prompt(effectivePrompt, policy?.allow_edits === false ? 'plan' : mode, turn.guidance);
             } catch (error) {
                 const status = (error as { status?: number } | null)?.status;
                 if (!request.signal.aborted && (status === 401 || status === 403)) this.disposeSession();

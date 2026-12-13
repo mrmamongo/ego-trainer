@@ -95,6 +95,11 @@ CREATE TABLE IF NOT EXISTS students (
   last_login_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS vibe_agent_settings (
+  student_id TEXT PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+  policy     TEXT NOT NULL
+);
+
 -- Stable external identity; names/emails never implicitly link local accounts.
 CREATE TABLE IF NOT EXISTS external_identities (
   issuer        TEXT NOT NULL,

@@ -23,7 +23,7 @@
 	let page = $state(1);
 	const pageSize = 25;
 
-	let { onSelect, userRole }: { onSelect: (studentId: string, username: string) => void; userRole: string } = $props();
+	let { onSelect, userRole }: { onSelect: (studentId: string, username: string, role: string) => void; userRole: string } = $props();
 	let isAdmin = $derived(userRole === 'admin');
 	let filteredStudents = $derived.by(() => {
 		const needle = search.trim().toLocaleLowerCase();
@@ -135,7 +135,7 @@
         <thead><tr><th>Пользователь</th><th>Роль</th><th class="num">Задач</th><th class="num">Решено</th><th class="num">Частично</th><th class="num">Не пройдено</th><th>Активность</th>{#if isAdmin}<th><span class="sr-only">Действия</span></th>{/if}</tr></thead>
         <tbody>{#each visibleStudents as student (student.student_id)}
           <tr>
-            <td><button class="user-link" onclick={() => onSelect(student.student_id, student.username)}><span class="avatar" aria-hidden="true">{student.username.slice(0, 1).toLocaleUpperCase()}</span><span>{student.username}</span></button></td>
+            <td><button class="user-link" onclick={() => onSelect(student.student_id, student.username, student.role)}><span class="avatar" aria-hidden="true">{student.username.slice(0, 1).toLocaleUpperCase()}</span><span>{student.username}</span></button></td>
             <td>{#if isAdmin}
               <select class="role-select" aria-label={`Роль пользователя ${student.username}`} value={student.role} onchange={(event) => handleRoleChange(student, (event.target as HTMLSelectElement).value)}>
                 <option value="student">Ученик</option>{#if student.role === 'mentor'}<option value="mentor" disabled>Наставник</option>{/if}<option value="admin">Администратор</option>
