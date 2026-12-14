@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ego_server import config
 from ego_server.deps import DbDep, require_role
+from ego_server.model_registry import registry_providers
 from ego_server.vibe_gateway import (
     GatewayError,
     StudentKeys,
@@ -44,11 +45,14 @@ def _require_student(db: DbDep, student_id: str) -> None:
         raise HTTPException(404, "Ученик не найден")
 
 
-def _snapshot(pilot: config.VibeSettings, limit: int | None, key: VirtualKey | None) -> ModelAccess:
-    options = configured_models(pilot)
+def _snapshot(
+    pilot: config.VibeSettings, limit: int | None, key: VirtualKey | None, db: DbDep,
+) -> ModelAccess:
+    available = pilot.model_copy(update={"providers": registry_providers(db, pilot)})
+    options = configured_models(available)
     if key is None:
         return ModelAccess(
-            configured=True, enabled=limit is not None, models=options if limit else [],
+            configured=True, enabled=limit is not None, models=configured_models(pilot) if limit else [],
             model_options=options, token_limit=limit, window=f"{pilot.window_hours}h",
         )
     rate = key.rate_limit
@@ -74,7 +78,7 @@ def get_access(student_id: str, db: DbDep) -> ModelAccess:
             key = StudentKeys(client, pilot, student_id).find()
     except GatewayError:
         raise HTTPException(503, "Шлюз моделей временно недоступен") from None
-    return _snapshot(pilot, pilot.student_limits.get(student_id), key)
+    return _snapshot(pilot, pilot.student_limits.get(student_id) if pilot.providers else None, key, db)
 
 
 @router.put("/students/{student_id}/access", response_model=ModelAccess)
@@ -86,17 +90,18 @@ def set_access(student_id: str, body: ModelAccessUpdate, db: DbDep) -> ModelAcce
 
     if body.enabled:
         selected = set(body.models)
-        if not selected or not selected <= set(configured_models(pilot)) or body.token_limit is None:
+        available = pilot.model_copy(update={"providers": registry_providers(db, pilot)})
+        if not selected or not selected <= set(configured_models(available)) or body.token_limit is None:
             raise HTTPException(422, "Выбери разрешённые модели и укажи общий лимит токенов")
         providers = {}
-        for name, provider in pilot.providers.items():
+        for name, provider in available.providers.items():
             models = [model for model in provider.allowed_models if f"{name}/{model}" in selected]
             if models:
                 providers[name] = provider.model_copy(update={"allowed_models": models})
         token_limit = body.token_limit
     else:
         providers = pilot.providers
-        token_limit = pilot.student_limits.get(student_id)
+        token_limit = pilot.student_limits.get(student_id) if pilot.providers else None
 
     try:
         with open_management_client(pilot) as client:
@@ -105,7 +110,7 @@ def set_access(student_id: str, body: ModelAccessUpdate, db: DbDep) -> ModelAcce
             )
     except GatewayError:
         raise HTTPException(503, "Не удалось обновить доступ в Bifrost") from None
-    return _snapshot(pilot, None, key)
+    return _snapshot(pilot, None, key, db)
 
 
 @router.get("/students/{student_id}/behavior", response_model=AgentPolicy)

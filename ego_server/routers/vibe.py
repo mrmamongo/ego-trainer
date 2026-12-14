@@ -41,7 +41,7 @@ def access(user: CurrentUser, db: DbDep, response: Response) -> VibeAccess:
     policy = get_agent_policy(db, user["sub"])
     if pilot is None:
         return VibeAccess(agent_policy=policy)
-    limit = pilot.student_limits.get(user["sub"])
+    limit = pilot.student_limits.get(user["sub"]) if pilot.providers else None
 
     try:
         with open_management_client(pilot) as client:
@@ -90,7 +90,7 @@ def reveal_key(user: CurrentUser, response: Response) -> VibeKey:
         raise HTTPException(404, "Раздел пока недоступен")
     if user["role"] != "student":
         raise HTTPException(403, "Для этой учётной записи доступ не выдан")
-    limit = pilot.student_limits.get(user["sub"])
+    limit = pilot.student_limits.get(user["sub"]) if pilot.providers else None
 
     try:
         with open_management_client(pilot) as client:

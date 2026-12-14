@@ -27,8 +27,9 @@ class VibeSettings(BaseModel):
     admin_username: str = Field(pattern=r"^[^:\s]+$")
     admin_password: SecretStr = Field(min_length=1, repr=False)
     base_url: AnyHttpUrl | None = None
-    providers: dict[ExactGatewaySelector, VibeProvider] = Field(min_length=1)
-    student_limits: dict[str, PositiveTokenLimit]
+    encrypted_provider_keys: bool = False
+    providers: dict[ExactGatewaySelector, VibeProvider] = Field(default_factory=dict)
+    student_limits: dict[str, PositiveTokenLimit] = Field(default_factory=dict)
     window_hours: int = Field(default=30 * 24, gt=0, le=10 * 365 * 24)
 
 

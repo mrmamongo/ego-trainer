@@ -100,6 +100,17 @@ CREATE TABLE IF NOT EXISTS vibe_agent_settings (
   policy     TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS vibe_provider_registry (
+  provider           TEXT PRIMARY KEY,
+  credential         TEXT NOT NULL,
+  catalog            TEXT NOT NULL,
+  revision           INTEGER NOT NULL,
+  key_pending        INTEGER NOT NULL DEFAULT 1,
+  gateway_scope      TEXT,
+  gateway_key_id     TEXT,
+  applied_models     TEXT NOT NULL DEFAULT '[]'
+);
+
 -- Stable external identity; names/emails never implicitly link local accounts.
 CREATE TABLE IF NOT EXISTS external_identities (
   issuer        TEXT NOT NULL,

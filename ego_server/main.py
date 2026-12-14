@@ -31,6 +31,7 @@ from ego_server.routers import (
     extension,
     forgejo_auth,
     lessons,
+    model_registry,
     progress,
     projects,
     run as run_router,
@@ -90,6 +91,7 @@ app.include_router(run_router.router, prefix="/run", tags=["run"])
 app.include_router(ai_router.router, prefix="/ai", tags=["ai"])
 app.include_router(vibe.router, prefix="/vibe", tags=["vibe"])
 app.include_router(vibe_admin.router, prefix="/admin/vibe", tags=["vibe-admin"])
+app.include_router(model_registry.router, prefix="/admin/model-registry", tags=["model-registry"])
 app.include_router(vibe_inference.router, prefix=VIBE_INFERENCE_PREFIX, tags=["vibe"])
 app.include_router(ai_router.admin_router, prefix="/admin/ai", tags=["ai-admin"])
 app.include_router(admin_router.router, prefix="/admin", tags=["admin"])

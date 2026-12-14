@@ -341,6 +341,44 @@ test('the cabinet session opens the panel and saves agent settings for a student
   expect(errors).toEqual([]);
 });
 
+test('the model registry saves a write-only Go key and publishes selected models', async ({ page }) => {
+  const errors = await mockApi(page, { role: 'admin' });
+  const shell = await readFile(new URL('../../ego_server/static/admin.html', import.meta.url), 'utf8');
+  const initial = {
+    revision: 0, credential_saved: false, vault_ready: true, gateway_ready: true,
+    catalog: [], published_models: [], credential_pending: false, configured_models: [],
+  };
+  const catalog = [{ id: 'coding-go', name: 'Coding Go', context: 65536 }];
+  await page.route('**/panel?from=student', route => route.fulfill({ body: shell, contentType: 'text/html; charset=utf-8' }));
+  await page.route('**/auth/panel-session', route => route.fulfill({ json: {
+    user_id: 'egor', username: 'Егор', role: 'admin',
+  } }));
+  await page.route('**/admin/model-registry', route => route.fulfill({ json: initial }));
+  await page.route('**/admin/model-registry/opencode-go/catalog', route => {
+    expect(route.request().postDataJSON()).toEqual({ revision: 0, api_key: 'oc_sk_mock' });
+    return route.fulfill({ json: {
+      ...initial, revision: 1, credential_saved: true, credential_pending: true, catalog,
+    } });
+  });
+  await page.route('**/admin/model-registry/opencode-go/models', route => {
+    expect(route.request().postDataJSON()).toEqual({ revision: 1, models: ['coding-go'] });
+    return route.fulfill({ json: {
+      ...initial, revision: 2, credential_saved: true, published_models: ['coding-go'], catalog,
+    } });
+  });
+  await signIn(page);
+  await page.goto('/panel?from=student');
+  await page.getByRole('button', { name: 'Реестр моделей' }).click();
+  await page.getByLabel('Ключ сервисного аккаунта OpenCode Go').fill('oc_sk_mock');
+  await page.getByRole('button', { name: 'Проверить ключ и загрузить модели' }).click();
+  await expect(page.getByText('Каталог обновлён.')).toBeVisible();
+  await expect(page.getByLabel('Ключ сервисного аккаунта OpenCode Go')).toHaveValue('');
+  await page.getByRole('checkbox', { name: /Coding Go/ }).check();
+  await page.getByRole('button', { name: 'Применить в Bifrost' }).click();
+  await expect(page.getByText('Модели доступны для выдачи ученикам.')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('guest can sign in on a direct task link and stays on that task', async ({ page }) => {
   await mockApi(page);
   await page.goto('/student/tasks/F10');

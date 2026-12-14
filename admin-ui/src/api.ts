@@ -229,6 +229,29 @@ export function studentAgentBehavior(studentId: string, body?: AgentBehavior): P
 	return request<AgentBehavior>(body ? 'PUT' : 'GET', `/admin/vibe/students/${encodeURIComponent(studentId)}/behavior`, body);
 }
 
+export interface ModelRegistrySnapshot {
+	revision: number;
+	credential_saved: boolean;
+	vault_ready: boolean;
+	gateway_ready: boolean;
+	catalog: { id: string; name: string; context: number | null }[];
+	published_models: string[];
+	credential_pending: boolean;
+	configured_models: string[];
+}
+
+export function getModelRegistry(): Promise<ModelRegistrySnapshot> {
+	return request('GET', '/admin/model-registry');
+}
+
+export function refreshOpenCodeGo(revision: number, apiKey?: string): Promise<ModelRegistrySnapshot> {
+	return request('POST', '/admin/model-registry/opencode-go/catalog', { revision, api_key: apiKey });
+}
+
+export function applyOpenCodeGoModels(revision: number, models: string[]): Promise<ModelRegistrySnapshot> {
+	return request('PUT', '/admin/model-registry/opencode-go/models', { revision, models });
+}
+
 export async function createUser(username: string, password: string, role: string): Promise<unknown> {
 	return request<unknown>('POST', '/admin/users', { username, password, role });
 }

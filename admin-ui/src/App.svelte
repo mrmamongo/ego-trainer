@@ -8,8 +8,9 @@
   import StudioWorkspace from './components/StudioWorkspace.svelte';
   import AISettings from './components/AISettings.svelte';
   import Settings from './components/Settings.svelte'; import Assistant from './components/Assistant.svelte';
-  type View = 'overview' | 'students' | 'catalog' | 'settings' | 'assistant' | 'student-ai';
-  const titles: Record<View, string> = { overview: 'Обзор сервиса', students: 'Пользователи', catalog: 'Редактор задач', settings: 'Настройки сервиса', assistant: 'AI-помощник', 'student-ai': 'Студенческий ассистент' };
+  import ModelRegistry from './components/ModelRegistry.svelte';
+  type View = 'overview' | 'students' | 'catalog' | 'settings' | 'assistant' | 'student-ai' | 'models';
+  const titles: Record<View, string> = { overview: 'Обзор сервиса', students: 'Пользователи', catalog: 'Редактор задач', settings: 'Настройки сервиса', assistant: 'AI-помощник', 'student-ai': 'Студенческий ассистент', models: 'Реестр моделей' };
   let view = $state<View>((Object.keys(titles).includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview') as View);
   let loggedIn = $state(false); let sessionSeen = $state(false); let checking = $state(true);
   let userRole = $state(''); let username = $state(''); let userId = $state(''); let authError = $state('');
@@ -24,7 +25,7 @@
     if (data.role === 'student') { setToken(null); authError = 'Админка доступна наставникам и администраторам.'; return; }
     if (userId && userId !== data.user_id) { selectedTask = null; selectedStudent = null; taskDraft = null; settingsDraft = null; dirty = false; view = 'overview'; }
     userId = data.user_id; username = data.username; userRole = data.role; authError = ''; loggedIn = true; sessionSeen = true;
-    if (userRole !== 'admin' && (view === 'settings' || view === 'assistant' || view === 'student-ai')) view = 'overview';
+    if (userRole !== 'admin' && ['settings', 'assistant', 'student-ai', 'models'].includes(view)) view = 'overview';
     void brand();
   }
   const fromCabinet = new URLSearchParams(location.search).get('from') === 'student';
@@ -74,7 +75,13 @@
         <button class:active={view === 'overview'} disabled={workBusy} onclick={() => navTo('overview')} aria-current={view === 'overview' ? 'page' : undefined}><Icon name="overview" size={18} /> Обзор</button>
         <button class:active={view === 'students'} disabled={workBusy} onclick={() => navTo('students')} aria-current={view === 'students' ? 'page' : undefined}><Icon name="users" size={18} /> Пользователи</button>
         <button class:active={view === 'catalog'} disabled={workBusy} onclick={() => navTo('catalog')} aria-current={view === 'catalog' ? 'page' : undefined}><Icon name="catalog" size={18} /> Каталог задач</button>
-        {#if isAdmin}<button class:active={view === 'student-ai'} disabled={workBusy} onclick={() => navTo('student-ai')} aria-current={view === 'student-ai' ? 'page' : undefined}><Icon name="ai" size={18} /> Студенческий AI</button><p class="nav-caption">Администрирование</p><button class:active={view === 'assistant'} disabled={workBusy} onclick={() => navTo('assistant')} aria-current={view === 'assistant' ? 'page' : undefined}><Icon name="ai" size={18} /> AI-помощник</button><button class:active={view === 'settings'} disabled={workBusy} onclick={() => navTo('settings')} aria-current={view === 'settings' ? 'page' : undefined}><Icon name="settings" size={18} /> Настройки</button>{/if}
+        {#if isAdmin}
+          <button class:active={view === 'student-ai'} disabled={workBusy} onclick={() => navTo('student-ai')} aria-current={view === 'student-ai' ? 'page' : undefined}><Icon name="ai" size={18} /> Студенческий AI</button>
+          <p class="nav-caption">Администрирование</p>
+          <button class:active={view === 'models'} disabled={workBusy} onclick={() => navTo('models')} aria-current={view === 'models' ? 'page' : undefined}><Icon name="ai" size={18} /> Реестр моделей</button>
+          <button class:active={view === 'assistant'} disabled={workBusy} onclick={() => navTo('assistant')} aria-current={view === 'assistant' ? 'page' : undefined}><Icon name="ai" size={18} /> AI-помощник</button>
+          <button class:active={view === 'settings'} disabled={workBusy} onclick={() => navTo('settings')} aria-current={view === 'settings' ? 'page' : undefined}><Icon name="settings" size={18} /> Настройки</button>
+        {/if}
       </nav>
       <div class="account"><strong>{username}</strong><small>{isAdmin ? 'Администратор' : 'Наставник'}{version ? ` · v${version}` : ''}</small><button disabled={workBusy} onclick={logout}><Icon name="logout" size={16} /> Выйти</button></div>
     </aside>
@@ -84,6 +91,7 @@
         {:else if view === 'students'}{#if selectedStudent}<StudentDetail studentId={selectedStudent.id} username={selectedStudent.username} studentRole={selectedStudent.role} {userRole} onBack={() => { selectedStudent = null; }} />{:else}<StudentList {userRole} onSelect={(id, username, role) => { selectedStudent = { id, username, role }; }} />{/if}
         {:else if view === 'catalog'}<StudioWorkspace role={userRole} initialTaskId={taskDraft?.task_id || ''} draft={taskDraft} onSettings={() => navTo('settings')} onReviewSettings={reviewSettings} onBusyChange={(value) => { workBusy = value; }} onDirtyChange={(value) => { dirty = value; }} onActiveTask={(id, label) => { selectedTask = id ? { id, task_id: label } : null; }} />
         {:else if view === 'student-ai' && isAdmin}<AISettings onBusyChange={(value) => { workBusy = value; }} onDirtyChange={(value) => { dirty = value; }} />
+        {:else if view === 'models' && isAdmin}<ModelRegistry />
         {:else if view === 'settings' && isAdmin}<Settings draft={settingsDraft} onBusyChange={(value) => { workBusy = value; }} onDirtyChange={(value) => { dirty = value; }} onSaved={saved} />
         {:else if view === 'assistant' && isAdmin}<Assistant onSettings={() => navTo('settings')} onReviewSettings={reviewSettings} onReviewTask={reviewTask} />{/if}
       </div>
