@@ -2,6 +2,11 @@ import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EgoApi, EgoApiError } from '../api';
 
+test('the public Cogito HTTP setting uses the canonical HTTPS origin for login and updates', () => {
+    const api = EgoApi.forBootstrap('http://cogito.born-in-july.ru/');
+    assert.equal(api.baseUrl, 'https://cogito.born-in-july.ru');
+});
+
 const originalFetch = globalThis.fetch;
 
 afterEach(() => {

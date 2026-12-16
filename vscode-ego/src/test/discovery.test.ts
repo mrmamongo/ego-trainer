@@ -50,6 +50,18 @@ test('discovery keeps an explicitly configured HTTP server and a disabled Vibe l
     assert.equal(discovery?.vibe, null);
 });
 
+test('discovery starts on HTTPS for the public Cogito host even if configured with HTTP', async () => {
+    globalThis.fetch = async (input, init) => {
+        const request = new Request(input, init);
+        assert.equal(request.url, 'https://cogito.born-in-july.ru/.well-known/ego');
+        assert.equal(request.redirect, 'error');
+        assert.equal(request.credentials, 'omit');
+        return Response.json(manifest);
+    };
+    const discovery = await fetchEgoDiscovery(' http://cogito.born-in-july.ru:80/ ');
+    assert.equal(discovery?.api, 'https://cogito.born-in-july.ru');
+});
+
 test('docs MCP is optional on older servers and normalized only within the same origin', async () => {
     globalThis.fetch = async () => Response.json(manifest);
     assert.equal((await fetchEgoDiscovery('https://cogito.example'))?.mcp_docs, undefined);
