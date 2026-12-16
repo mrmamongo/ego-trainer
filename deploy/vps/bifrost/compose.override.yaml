@@ -1,0 +1,46 @@
+# Cogito managed Bifrost
+services:
+  cogito-server:
+    env_file:
+      - ./bifrost/cogito.env
+    networks:
+      - cogito_models
+  bifrost:
+    image: maximhq/bifrost:v2.8.0@sha256:0aabbad1f76822d03071470fc1fdd05957392f5568080b74410f5a852123afc5
+    env_file:
+      - ./bifrost/gateway.env
+    environment:
+      GOMEMLIMIT: 192MiB
+      GOMAXPROCS: "2"
+    networks:
+      - cogito_models
+    volumes:
+      - bifrost-data:/app/data
+      - ./bifrost/config.json:/app/data/config.json:ro
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 320m
+    cpus: 0.50
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 4s
+      start_period: 30s
+      retries: 5
+
+networks:
+  cogito_models:
+    driver: bridge
+
+volumes:
+  bifrost-data:

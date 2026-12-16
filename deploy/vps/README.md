@@ -67,6 +67,33 @@ sudo docker compose --project-directory /opt/cogito -f /opt/cogito/compose.yaml 
 
 The public registration endpoint is disabled. After the first administrator signs in, accounts can be managed from the admin panel; the first mentor role still requires the trusted server CLI per the role policy.
 
+## Private Bifrost gateway
+
+For a first installation, stage `deploy/release.py` and the adjacent
+`deploy/vps/bifrost/` directory from the same commit. Use `--enable-bifrost`
+with an image release. Run the same command with `--dry-run` first. The
+installer creates a private management password and an independent encryption
+key on the host. It starts the gateway before switching Cogito and checks
+management access and the public discovery URL after the switch.
+
+The gateway has no published ports. Only Cogito and Bifrost share the
+`cogito_models` network. The public API goes through Cogito at `/vibe/v1`.
+Publishing models and issuing student access are separate administrator actions.
+
+Back up the `cogito_bifrost-data` volume and the root-only `/opt/cogito/bifrost/`
+directory together. Keep the key stable across restarts. The first-install
+rollback stops the gateway and withdraws its Compose override while retaining
+the volume and the original keys for a retry.
+
+Subsequent releases automatically include the managed override. For manual
+inspection use both Compose files. Never print the resolved configuration
+with secrets into a release log.
+
+```sh
+cd /opt/cogito
+docker compose -f compose.yaml -f compose.override.yaml ps
+```
+
 ## Traefik v3.2 file-provider integration
 
 This VPS uses Traefik's **file provider**, not the Docker provider. Do not add Docker labels or mount the Docker socket. The Traefik container and `cogito-server` must share the Compose network `cogito_proxy`.

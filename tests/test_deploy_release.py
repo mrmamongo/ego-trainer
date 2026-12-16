@@ -669,6 +669,80 @@ def test_dry_run_prints_plan_without_side_effects(tmp_path, capsys):
     assert sorted(p.name for p in (root / "content" / "projects").iterdir()) == ["python-start"]
 
 
+def test_bifrost_dry_run_never_creates_gateway_files(tmp_path, capsys):
+    root = _make_prod(tmp_path)
+    cfg = _new_image_release(root, enable_bifrost=True)
+    fake = FakeRunner(_docker_outputs())
+    code = release.run_release(cfg, run=as_runner(fake, dry_run=True), dry_run=True)
+    assert code == release.EXIT_OK
+    plan = capsys.readouterr().out
+    assert "Bifrost: private network" in plan and "management_status" in plan
+    assert not (root / "bifrost").exists()
+    assert not (root / "compose.override.yaml").exists()
+    assert not cfg.release_dir.exists()
+    assert not any("up" in args for args in fake.calls)
+
+
+def test_bifrost_bootstrap_and_future_releases_retain_private_gateway(tmp_path, capsys):
+    root = _make_prod(tmp_path)
+    cfg = _new_image_release(root, enable_bifrost=True)
+    fake = FakeRunner(_docker_outputs())
+    base = FakeFetch()
+
+    def fetch(port, path, tries):
+        if path == "/.well-known/ego":
+            return 200, b'{"api":"https://example.test","vibe":"https://example.test/vibe/v1"}'
+        return base(port, path, tries)
+
+    assert release.run_release(
+        cfg, run=as_runner(fake), fetch=fetch, getuid=lambda: 1000
+    ) == release.EXIT_OK
+    folder = root / "bifrost"
+    env = dict(s.split("=", 1) for s in (folder / "gateway.env").read_text().splitlines())
+    client = json.loads((folder / "cogito.env").read_text().split("=", 1)[1].strip().strip("'"))
+    assert client["admin_password"] == env["BIFROST_ADMIN_PASSWORD"]
+    assert client["admin_password"] != env["BIFROST_ENCRYPTION_KEY"]
+    assert client["encrypted_provider_keys"] and not client["student_limits"]
+    assert not client["providers"]
+    assert "BIFROST_ENCRYPTION_KEY" not in (folder / "cogito.env").read_text()
+    out = capsys.readouterr().out + str(fake.calls)
+    assert client["admin_password"] not in out and env["BIFROST_ENCRYPTION_KEY"] not in out
+    overlay = root / "compose.override.yaml"
+    assert overlay.is_file() and "ports:" not in overlay.read_text()
+    assert str(overlay) in release.Release(_new_image_release(root)).compose
+    bootstrap = next(i for i, args in enumerate(fake.calls) if args[-1] == "bifrost")
+    switch = next(i for i, args in enumerate(fake.calls) if args[-1] == "cogito-server")
+    assert bootstrap < switch
+
+
+def test_bifrost_bad_discovery_rolls_back_without_regenerating_keys(tmp_path, capsys):
+    root = _make_prod(tmp_path)
+    cfg = _new_image_release(root, enable_bifrost=True)
+    fake = FakeRunner(_docker_outputs())
+    before = cfg.env_path.read_bytes()
+    assert release.run_release(
+        cfg, run=as_runner(fake), fetch=FakeFetch(), getuid=lambda: 1000,
+    ) == release.EXIT_ABORT
+    assert "ROLLED BACK" in capsys.readouterr().err
+    assert cfg.env_path.read_bytes() == before and not (root / "compose.override.yaml").exists()
+    assert any(args[-2:] == ["stop", "bifrost"] for args in fake.calls)
+    key_file = root / "bifrost" / "gateway.env"
+    original = key_file.read_bytes()
+    release.Release(cfg, run=as_runner(fake)).enable_gateway()
+    assert key_file.read_bytes() == original
+
+
+def test_bifrost_never_replaces_external_config(tmp_path):
+    root = _make_prod(tmp_path)
+    cfg = _new_image_release(root, enable_bifrost=True)
+    override = root / "compose.override.yaml"
+    override.write_text("services: {}")
+    job = release.Release(cfg, run=as_runner(FakeRunner(_docker_outputs())))
+    with pytest.raises(release.ReleaseError, match="Unmanaged"):
+        job.preconditions()
+    assert override.read_text() == "services: {}"
+
+
 def test_operations_log_records_only_real_attempts(tmp_path):
     root = _make_prod(tmp_path)
     cfg = _new_image_release(root)

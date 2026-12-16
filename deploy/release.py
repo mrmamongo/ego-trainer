@@ -48,6 +48,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -69,6 +70,8 @@ LIVE_CONTAINER = "cogito-cogito-server-1"
 CANDIDATE_CONTAINER = "rel-candidate"
 LIVE_PORT = 18081
 CANDIDATE_PORT = 18099
+BIFROST_FILES = Path(__file__).resolve().parent / "vps" / "bifrost"
+BIFROST_MARKER = "# Cogito managed Bifrost"
 
 DEFAULT_PAGES = ("/", "/panel", "/ide", "/student")
 # Row counts that must never change during a release.
@@ -610,6 +613,7 @@ class Config:
     notes: str | None = None
     require_dark_theme: bool = True
     no_cleanup: bool = False
+    enable_bifrost: bool = False
     registry: str = REGISTRY
     root: Path = ROOT
 
@@ -865,6 +869,13 @@ class Release:
             "docker", "compose", "--project-directory", str(config.root),
             "-f", str(config.root / "compose.yaml"),
         ]
+        self.overlay = config.root / "compose.override.yaml"
+        self.added_gateway = False
+        self.managed_gateway = self.overlay.is_file() and self.overlay.read_text(
+            encoding="utf-8"
+        ).startswith(BIFROST_MARKER)
+        if self.managed_gateway:
+            self.compose += ["-f", str(self.overlay)]
 
     # -- small helpers ---------------------------------------------------
     def step(self, text: str) -> None:
@@ -948,6 +959,76 @@ class Release:
             ]
         if cfg.publish_vsix:
             self.expected_vsix = vsix_metadata(cfg.publish_vsix)
+        if cfg.enable_bifrost:
+            if not cfg.image:
+                raise ReleaseError("--enable-bifrost requires --image")
+            if self.overlay.is_symlink() or (self.overlay.exists() and not self.managed_gateway):
+                raise ReleaseError("Unmanaged Compose override, refusing to replace it")
+            if not self.managed_gateway:
+                if re.search(r"^\s*EGO_VIBE\s*=", env_text, re.MULTILINE):
+                    raise ReleaseError("An existing EGO_VIBE setting requires manual review")
+                for name in ("config.json", "compose.override.yaml"):
+                    if not (BIFROST_FILES / name).is_file():
+                        raise ReleaseError(f"Missing Bifrost template: {name}")
+            directory = cfg.root / "bifrost"
+            if directory.is_symlink():
+                raise ReleaseError("Bifrost directory must be local")
+            if directory.exists() or self.managed_gateway:
+                if not all((directory / f).is_file() for f in ("config.json", "gateway.env", "cogito.env")):
+                    raise ReleaseError("Incomplete Bifrost installation, restore the original keys")
+            elif self.run(["docker", "volume", "ls", "-q", "--filter",
+                           "name=^cogito_bifrost-data$"], mutating=False).strip():
+                raise ReleaseError("Bifrost data already exists, restore the original keys")
+
+    def enable_gateway(self) -> None:
+        """One-time private gateway provisioning. No secret is passed as a CLI argument."""
+        self.step("Bifrost: private network, persistent encrypted store, no host ports")
+        if not self.managed_gateway:
+            directory = self.cfg.root / "bifrost"
+            if not self.dry_run:
+                if not directory.exists():
+                    directory.mkdir(mode=0o700)
+                    password = secrets.token_hex(32)
+                    settings = {
+                        "instance": "cogito-prod", "admin_url": "http://bifrost:8080",
+                        "admin_username": "cogito", "admin_password": password,
+                        "encrypted_provider_keys": True, "providers": {}, "student_limits": {},
+                        "window_hours": 720,
+                    }
+                    for name, value in (
+                        ("gateway.env", "BIFROST_ADMIN_USERNAME=cogito\n"
+                         f"BIFROST_ADMIN_PASSWORD={password}\n"
+                         f"BIFROST_ENCRYPTION_KEY={secrets.token_hex(32)}\n"),
+                        ("cogito.env", "EGO_VIBE='" + json.dumps(settings) + "'\n"),
+                    ):
+                        fd = os.open(directory / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                        with os.fdopen(fd, "w", encoding="utf-8") as file:
+                            file.write(value)
+                    shutil.copyfile(BIFROST_FILES / "config.json", directory / "config.json")
+                    (directory / "config.json").chmod(0o644)
+                template = (BIFROST_FILES / self.overlay.name).read_text(encoding="utf-8")
+                with self.overlay.open("x", encoding="utf-8") as file:
+                    file.write(template)
+                self.added_gateway = True
+            self.compose += ["-f", str(self.overlay)]
+        self.run([*self.compose, "config", "--quiet"])
+        self.run([*self.compose, "up", "-d", "--no-deps", "--wait", "--wait-timeout", "120", "bifrost"])
+
+    def check_gateway(self) -> None:
+        self.step("Bifrost: check authenticated management and discovery")
+        self.run([
+            "docker", "exec", LIVE_CONTAINER, "python", "-c",
+            "from ego_server.config import settings; "
+            "from ego_server.vibe_gateway import management_status; "
+            "v=settings.vibe; "
+            "raise SystemExit(0 if v and v.encrypted_provider_keys and "
+            "management_status(v)=='available' else 1)",
+        ])
+        if not self.dry_run:
+            metadata = json.loads(self.require(LIVE_PORT, "/.well-known/ego", "live"))
+            if not metadata.get("vibe") or metadata["vibe"] != metadata["api"] + "/vibe/v1":
+                raise CheckFailed("Bifrost discovery endpoint does not match the public API")
+            print("  authenticated Bifrost API and Vibe URL OK")
 
     def running_image(self) -> str:
         """Image reference the live container runs (``Config.Image``)."""
@@ -1247,6 +1328,19 @@ class Release:
         cfg = self.cfg
         print("\n!! rolling back")
         extension_restored = True
+        gateway_restored = True
+        if self.added_gateway:
+            try:
+                self.run([*self.compose, "stop", "bifrost"])
+            except Exception:
+                print("!! failed to stop Bifrost during rollback")
+                gateway_restored = False
+            try:
+                self.overlay.replace(cfg.backup_dir / "failed-compose.override.yaml")
+            except OSError:
+                print("!! failed to withdraw the Bifrost Compose override")
+                gateway_restored = False
+            self.compose = self.compose[:-2]
         if self.vsix_attempted:
             try:
                 self.restore_extension()
@@ -1281,7 +1375,7 @@ class Release:
                 print(f"!! after rollback /health is {status}")
                 return False
             print("  rollback: previous image and content are live again")
-            return extension_restored
+            return extension_restored and gateway_restored
         except Exception as exc:  # noqa: BLE001 — rollback must report, not crash
             print(f"!! rollback failed: {exc}")
             return False
@@ -1311,6 +1405,8 @@ class Release:
         self.publish_image()
         self.switched = True
         try:
+            if cfg.enable_bifrost:
+                self.enable_gateway()
             if cfg.content:
                 self.step("switch content")
                 self.place_content()
@@ -1325,6 +1421,8 @@ class Release:
             self.step("live checks")
             self.require(LIVE_PORT, "/health", "live", tries=30)
             self.check_pages(LIVE_PORT, "live")
+            if cfg.enable_bifrost:
+                self.check_gateway()
             after = read_counts(cfg.live_db, cfg.expect)
             print(f"  after: {after}")
             problems = compare_counts(after, self.before, cfg.expect, "live")
@@ -1354,6 +1452,8 @@ class Release:
             self.candidate()
         self.backup()
         self.publish_image()
+        if self.cfg.enable_bifrost:
+            self.enable_gateway()
         if self.cfg.content:
             self.step("switch content")
             print(f"  would place {', '.join(sorted(self.cfg.content))}")
@@ -1367,6 +1467,8 @@ class Release:
         if self.cfg.content:
             self.sync_tasks(LIVE_CONTAINER)
         self.step("live checks")
+        if self.cfg.enable_bifrost:
+            self.check_gateway()
         print(f"  would check 127.0.0.1:{LIVE_PORT}: /health, "
               f"{', '.join(DEFAULT_PAGES)}, their /static assets, counters")
         if self.cfg.publish_vsix:
@@ -1511,6 +1613,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--notes", help="release notes for --publish-vsix")
     parser.add_argument(
+        "--enable-bifrost", action="store_true",
+        help="provision the private VPS gateway and verify it after switching images",
+    )
+    parser.add_argument(
         "--no-dark-theme-check",
         action="store_true",
         help='skip the [data-theme="dark"] assertion on /static/student.css',
@@ -1550,6 +1656,7 @@ def main(
             no_dark_theme_check=args.no_dark_theme_check,
             no_cleanup=args.no_cleanup,
         )
+        config.enable_bifrost = args.enable_bifrost
     except ConfigError as exc:
         parser.error(str(exc))  # argparse prints usage and exits with 2
         raise AssertionError("unreachable") from None
