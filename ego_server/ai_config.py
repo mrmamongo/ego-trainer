@@ -4,7 +4,7 @@ import json
 from decimal import Decimal
 
 from fastapi import HTTPException
-from pydantic import BaseModel, Field, PrivateAttr, SecretStr, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, SecretStr, field_validator, model_validator
 
 from ego_server import model_registry as registry
 
@@ -16,7 +16,7 @@ class ModelSettings(BaseModel):
     api_key: SecretStr = SecretStr("")
     input_usd_per_million: Decimal = Field(default=Decimal("0"), ge=0)
     output_usd_per_million: Decimal = Field(default=Decimal("0"), ge=0)
-    max_output_tokens: int = Field(default=1024, ge=128, le=4096)
+    max_output_tokens: int = Field(default=1024, ge=128, le=65536)
     json_mode: bool = True
 
     @field_validator("base_url")
@@ -32,9 +32,29 @@ class AISettings(BaseModel):
     main: ModelSettings = Field(default_factory=ModelSettings)
     guard: ModelSettings = Field(default_factory=lambda: ModelSettings(max_output_tokens=256))
     timeout_seconds: float = Field(default=45, ge=1, le=120)
-    max_context_bytes: int = Field(default=48000, ge=8000, le=128000)
-    max_reply_bytes: int = Field(default=12000, ge=1000, le=32000)
+    max_context_tokens: int = Field(default=12000, ge=1024, le=1048576)
+    max_reply_tokens: int = Field(default=3000, ge=128, le=65536)
     max_turns: int = Field(default=20, ge=6, le=40)
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_byte_limits(cls, values):
+        """Read old SQLite documents and older clients. New token fields always win."""
+        if not isinstance(values, dict):
+            return values
+        data = dict(values)
+        for field in ("max_context", "max_reply"):
+            old = data.pop(field + "_bytes", None)
+            if old is not None and field + "_tokens" not in data:
+                if type(old) is not int:
+                    raise ValueError("Некорректный прежний лимит")
+                # Only a one-time migration estimate. Live requests use tokenization.
+                data[field + "_tokens"] = (old + 3) // 4
+        return data
+
+    def limited_model(self, model: ModelSettings) -> ModelSettings:
+        limit = min(model.max_output_tokens, self.max_reply_tokens)
+        return model.model_copy(update={"max_output_tokens": limit})
 
     @property
     def ready(self) -> bool:
@@ -63,7 +83,8 @@ def _registry_values(card: registry.ModelCard) -> dict:
 
 def public_settings(db) -> dict:
     row = db.execute("SELECT * FROM ai_settings WHERE id = 1").fetchone()
-    data = json.loads(row["settings_json"]) if row else AISettings().model_dump(mode="json")
+    settings = AISettings.model_validate_json(row["settings_json"]) if row else AISettings()
+    data = settings.model_dump(mode="json")
     for name in ("main", "guard"):
         data[name].pop("api_key", None)
         data[name]["api_key_set"] = bool(row and row[name + "_key"])

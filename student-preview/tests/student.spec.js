@@ -351,6 +351,48 @@ test('the cabinet session opens the panel and saves agent settings for a student
   expect(errors).toEqual([]);
 });
 
+test('admin can distinguish gateway failures and save student token limits', async ({ page }) => {
+  const errors = await mockApi(page, { role: 'admin' });
+  const shell = await readFile(new URL('../../ego_server/static/admin.html', import.meta.url), 'utf8');
+  await page.route('**/panel?from=student', route => route.fulfill({ body: shell, contentType: 'text/html; charset=utf-8' }));
+  await page.route('**/auth/panel-session', route => route.fulfill({ json: {
+    user_id: 'egor', username: 'Егор', role: 'admin',
+  } }));
+  let gateway = 'unconfigured';
+  await page.route('**/admin/operations', route => route.fulfill({ json: {
+    gateway: gateway !== 'unconfigured', gateway_status: gateway, revocations: [], waiting: 0,
+    versions: [], releases: [], collab: false, last_inference: null,
+  } }));
+  const model = { base_url: 'https://models.test/v1', model: 'test', json_mode: true,
+    input_usd_per_million: 0, output_usd_per_million: 0, max_output_tokens: 1024 };
+  let config = { enabled: true, main: model, guard: { ...model, max_output_tokens: 256 },
+    max_context_tokens: 12000, max_reply_tokens: 3000, timeout_seconds: 45, max_turns: 20 };
+  await page.route('**/admin/ai/settings', route => {
+    if (route.request().method() === 'PUT') config = route.request().postDataJSON();
+    return route.fulfill({ json: config });
+  });
+  await signIn(page);
+  await page.goto('/panel?from=student');
+  await page.getByRole('button', { name: 'Диагностика', exact: true }).click();
+  await expect(page.getByText('Bifrost · не настроен')).toBeVisible();
+  for (const [status, label] of [['denied', 'доступ запрещён'], ['available', 'API управления доступен']]) {
+    gateway = status;
+    await page.getByRole('button', { name: 'Проверить снова' }).click();
+    await expect(page.getByText('Bifrost · ' + label)).toBeVisible();
+  }
+  await page.getByRole('button', { name: 'Студенческий AI', exact: true }).click();
+  await page.getByLabel('Контекст, токены').fill('24000');
+  await page.getByLabel('Ответ, токены').fill('500');
+  await expect(page.getByText(/До 500 токенов/)).toBeVisible();
+  await expect(page.getByText(/До 256 токенов/)).toBeVisible();
+  await page.getByRole('button', { name: 'Сохранить настройки' }).click();
+  await expect(page.getByText(/Настройки сохранены/)).toBeVisible();
+  expect(config).toMatchObject({ max_context_tokens: 24000, max_reply_tokens: 500 });
+  expect(config).not.toHaveProperty('max_reply_bytes');
+  expect(config).not.toHaveProperty('max_context_bytes');
+  expect(errors).toEqual([]);
+});
+
 test('the model registry saves a write-only Go key and publishes selected models', async ({ page }) => {
   const errors = await mockApi(page, { role: 'admin' });
   const shell = await readFile(new URL('../../ego_server/static/admin.html', import.meta.url), 'utf8');

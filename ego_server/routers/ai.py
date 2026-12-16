@@ -36,6 +36,9 @@ async def put_config(body: AISettings, db: DbDep, user: CurrentUser):
     result = save_settings(db, body)
     audit(db, user["sub"], "Настройки тьютора", "Сервис", "ai", {
         "enabled": body.enabled, "main": body.main.model, "guard": body.guard.model,
+        "max_context_tokens": body.max_context_tokens, "max_reply_tokens": body.max_reply_tokens,
+        "main_output_tokens": body.main.max_output_tokens,
+        "guard_output_tokens": body.guard.max_output_tokens,
     })
     db.commit()
     return result
@@ -47,7 +50,7 @@ async def get_access(db: DbDep, user: CurrentUser):
 
 
 @router.post("/sessions")
-async def create_session(body: SessionCreate, db: DbDep, user: CurrentUser):
+def create_session(body: SessionCreate, db: DbDep, user: CurrentUser):
     require_task_access(db, user, body.task_id)
     return ai.create_session(db, user["sub"], body)
 

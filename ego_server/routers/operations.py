@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from ego_server import config
 from ego_server.deps import DbDep, require_role
@@ -21,6 +21,7 @@ from ego_server.service_settings import (
     save_settings,
 )
 from ego_server.sync import sync_from_path
+from ego_server.vibe_gateway import management_status
 
 
 router = APIRouter()
@@ -65,7 +66,8 @@ def restore_settings(event_id: int, db: DbDep, user: Admin, revision: int = Quer
 
 
 @router.get("/operations")
-def diagnostics(db: DbDep, user: Admin):
+def diagnostics(db: DbDep, user: Admin, response: Response):
+    response.headers["Cache-Control"] = "no-store"
     directory = extension_dir(config.settings)
     versions = sorted(
         [
@@ -118,6 +120,7 @@ def diagnostics(db: DbDep, user: Admin):
         "revocations": revocations,
         "waiting": queue,
         "gateway": bool(config.settings.vibe),
+        "gateway_status": management_status(config.settings.vibe),
         "collab": config.settings.collab_enabled,
         "last_inference": db.execute(
             "SELECT MAX(created_at) FROM ai_usage WHERE outcome='delivered'"

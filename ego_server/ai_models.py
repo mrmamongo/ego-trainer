@@ -43,7 +43,7 @@ class MessageRequest(BaseModel):
 
 class TutorDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    reply: str = Field(min_length=1, max_length=12000)
+    reply: str = Field(min_length=1)
     step_passed: StrictBool = False
     evidence: str = Field(default="", max_length=1000)
 

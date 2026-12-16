@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from ego_server.ai_config import AISettings, ModelSettings, get_settings, save_settings
 from ego_server.auth import create_token
@@ -220,6 +221,120 @@ def test_encrypted_config_persists_and_keys_are_never_returned(env):
     assert cleared.status_code == 200 and not cleared.json()["main"]["api_key_set"]
 
 
+def test_legacy_limits_are_migrated_once_without_replacing_a_key(env):
+    client, headers, connect = env
+    with connect() as db:
+        settings = get_settings(db)
+        settings.main.api_key = SecretStr("preserved")
+        save_settings(db, settings)
+        payload = json.loads(db.execute("SELECT settings_json FROM ai_settings").fetchone()[0])
+        del payload["max_context_tokens"], payload["max_reply_tokens"]
+        payload.update(max_context_bytes=48001, max_reply_bytes=12000)
+        db.execute("UPDATE ai_settings SET settings_json=?", (json.dumps(payload),))
+        assert get_settings(db).max_context_tokens == 12001
+    url = "/admin/ai/settings"
+    current = client.get(url, headers=headers["root"]).json()
+    assert current["max_context_tokens"] == 12001 and current["max_reply_tokens"] == 3000
+    assert "max_context_bytes" not in current and "max_reply_bytes" not in current
+    current.update(max_reply_tokens=512, max_context_tokens=8192)
+    saved = client.put(url, headers=headers["root"], json=current)
+    assert saved.status_code == 200 and saved.json() == current
+    with connect() as db:
+        stored = db.execute("SELECT settings_json FROM ai_settings").fetchone()[0]
+        assert "_bytes" not in stored and "preserved" not in stored
+        assert get_settings(db).main.api_key.get_secret_value() == "preserved"
+    invalid = {**current, "max_context_tokens": 0}
+    assert client.put(url, headers=headers["root"], json=invalid).status_code == 422
+
+
+def test_token_limits_and_fallback_usage_use_the_actual_messages(env, monkeypatch):
+    from ego_server import ai
+    from ego_server.ai_tokens import chat_tokens, text_tokens
+
+    provision(env)
+    with env[2]() as db:
+        settings = get_settings(db)
+        settings.max_context_tokens = 4096
+        settings.max_reply_tokens = 300
+        settings.guard.max_output_tokens = 160
+        save_settings(db, settings)
+    calls = []
+
+    def provider(model, messages, settings):
+        body = {"reply": "Разбери пример."} if model.model == "tutor" else {"allow": True, "reason": "ok"}
+        raw = json.dumps(body, ensure_ascii=False)
+        calls.append((model, messages, raw))
+        return {"choices": [{"message": {"content": raw}}]}
+
+    monkeypatch.setattr(ai, "_provider_sync", provider)
+    code = " пример" * 800 + " <|endoftext|>"
+    assert len(code.encode()) > 4096 > text_tokens("tutor", code)
+    response = send(env, new_session(env, student_code=code), "Объясни")
+    assert response.status_code == 200, response.text
+    assert [model.max_output_tokens for model, _, _ in calls] == [300, 160]
+    with env[2]() as db:
+        usage = db.execute("SELECT * FROM ai_usage ORDER BY id").fetchall()
+        assert len(usage) == 2
+        for row, (model, messages, raw) in zip(usage, calls, strict=True):
+            assert row["input_tokens"] == chat_tokens(model.model, messages)
+            assert row["output_tokens"] == text_tokens(model.model, raw)
+            assert row["estimated"] == 1
+        assert get_settings(db).main.max_output_tokens == 1024
+
+
+def test_oversize_context_never_calls_the_provider_or_reserves_funds(env, monkeypatch):
+    provision(env)
+    client, headers, connect = env
+    with connect() as db:
+        settings = get_settings(db)
+        settings.max_context_tokens = 1024
+        save_settings(db, settings)
+    calls = fake_provider(monkeypatch, [])
+    oversized = " тест" * 2000
+    session = client.post("/ai/sessions", headers=headers["alice"], json={
+        "task_id": "T1", "student_code": oversized,
+    })
+    assert session.status_code == 413
+    response = send(env, new_session(env), " 🚀" * 1000)
+    assert response.status_code == 413 and "токен" in response.text
+    assert not calls
+    with connect() as db:
+        assert not db.execute("SELECT 1 FROM ai_requests").fetchone()
+        assert db.execute("SELECT reserved FROM ai_accounts").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("over_limit", ["reported", "unreported", "guard"])
+def test_excess_generation_is_recorded_but_never_delivered(env, monkeypatch, over_limit):
+    from ego_server import ai
+
+    provision(env)
+    session_id = new_session(env)
+    with env[2]() as db:
+        settings = get_settings(db)
+        settings.max_reply_tokens = 128
+        save_settings(db, settings)
+    calls = []
+
+    def provider(model, messages, settings):
+        calls.append(model.model)
+        draft = "PRIVATE_DRAFT" + (" пример" * 200 if over_limit == "unreported" else "")
+        body = {"reply": draft} if model.model == "tutor" else {"allow": True, "reason": "ok"}
+        result = {"choices": [{"message": {"content": json.dumps(body, ensure_ascii=False)}}]}
+        if over_limit != "unreported":
+            excess = (model.model == "tiny") == (over_limit == "guard")
+            result["usage"] = {"prompt_tokens": 40, "completion_tokens": 129 if excess else 128}
+        return result
+
+    monkeypatch.setattr(ai, "_provider_sync", provider)
+    result = send(env, session_id, "Вопрос")
+    assert result.status_code == 502 and "PRIVATE_DRAFT" not in result.text
+    assert calls == (["tutor", "tiny"] if over_limit == "guard" else ["tutor"])
+    with env[2]() as db:
+        assert not db.execute("SELECT 1 FROM ai_messages").fetchone()
+        assert db.execute("SELECT reserved FROM ai_accounts").fetchone()[0] == 0
+        assert db.execute("SELECT MAX(output_tokens) FROM ai_usage").fetchone()[0] > 128
+
+
 def test_credit_is_idempotent(env):
     provision(env)
     client, headers, _ = env
@@ -398,7 +513,6 @@ def test_crashed_request_is_recovered_without_losing_budget(env):
 def test_openai_compatible_transport_runs_tutor_then_guard(env):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
-    from pydantic import SecretStr
 
     received = []
 
@@ -436,12 +550,15 @@ def test_openai_compatible_transport_runs_tutor_then_guard(env):
                 settings.main.base_url = settings.guard.base_url = (
                     f"http://127.0.0.1:{server.server_port}/v1"
                 )
+                settings.max_reply_tokens = 500
+                settings.guard.max_output_tokens = 256
                 settings.main.api_key = SecretStr("transport-key")
                 save_settings(db, settings)
             response = send(env, new_session(env), "Подсказка")
             assert response.status_code == 200, response.text
             assert [p[0] for p in received] == ["/v1/chat/completions"] * 2
             assert [p[1]["model"] for p in received] == ["tutor", "tiny"]
+            assert [p[1]["max_tokens"] for p in received] == [500, 256]
             assert received[0][2] == "Bearer transport-key"
             assert all("tools" not in p[1] for p in received)
         finally:

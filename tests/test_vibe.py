@@ -104,6 +104,42 @@ def _auth(student_id):
     return {"Authorization": f"Bearer {token}"}
 
 
+@pytest.mark.parametrize(
+    "state", ["unconfigured", "available", "denied", "unavailable", "invalid_response", "timeout"]
+)
+def test_operations_checks_management_without_issuing_a_key(pilot, monkeypatch, state):
+    from ego_server import vibe_gateway
+
+    client, gateway = pilot
+    probes = []
+
+    def respond(request):
+        probes.append(request)
+        assert request.method == "GET" and request.url.path == "/api/governance/virtual-keys"
+        assert request.url.params["redact_values"] == "true"
+        assert request.url.params["limit"] == "1"
+        if state == "timeout":
+            raise httpx.ReadTimeout("private gateway error")
+        if state == "available":
+            return gateway.handle(request)
+        code = {"denied": 403, "unavailable": 503, "invalid_response": 200}[state]
+        return httpx.Response(code, text="private gateway error")
+
+    if state == "unconfigured":
+        monkeypatch.setattr(config.settings, "vibe", None)
+    monkeypatch.setattr(vibe_gateway, "open_management_client", lambda settings: httpx.Client(
+        base_url=str(settings.admin_url), transport=httpx.MockTransport(respond)
+    ))
+    assert client.get("/admin/operations", headers=_auth("mentor")).status_code == 403
+    assert not probes
+    result = client.get("/admin/operations", headers=_auth("admin"))
+    assert result.status_code == 200 and result.json()["gateway_status"] == state
+    assert result.headers["cache-control"] == "no-store"
+    assert "private gateway error" not in result.text and "test-secret" not in result.text
+    assert len(probes) == (0 if state == "unconfigured" else 1)
+    assert not gateway.created
+
+
 def test_unapproved_accounts_cannot_provision_keys(pilot):
     client, gateway = pilot
     assert client.get("/vibe/access").status_code == 401

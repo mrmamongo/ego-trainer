@@ -22,6 +22,7 @@ from ego.parser import parse_task_file
 from ego_server import ai_config, model_registry
 from ego_server.ai_config import ModelSettings
 from ego_server.ai_models import AIAccount, GuardVerdict, MessageRequest, SessionCreate, TutorDraft
+from ego_server.ai_tokens import chat_tokens, text_tokens
 from ego_server.db_helpers import get_task_meta
 
 
@@ -183,8 +184,9 @@ def create_session(db, student_id: str, body: SessionCreate) -> dict:
         task = parse_task_file(_resolve_md_path(meta["md_path"]))
         context = {"statement": task.statement_md, "code": body.student_code}
     context_json = json.dumps(context, ensure_ascii=False)
-    if len(context_json.encode()) > ai_config.get_settings(db).max_context_bytes // 2:
-        raise HTTPException(413, "Учебный контекст слишком большой; выбери меньший фрагмент")
+    settings = ai_config.get_settings(db)
+    # Do not open an unusable session or mark a defense pending if its first turn cannot fit.
+    _prepare_request(settings, _context(body.mode, context), [_question("")])
     session_id = uuid4().hex
     try:
         db.execute(
@@ -258,7 +260,60 @@ def _provider_sync(model: ModelSettings, messages: list[dict], settings) -> dict
         raise HTTPException(502, "AI provider unavailable or invalid response") from exc
 
 
-async def _call(db, student_id, request_id, purpose, model, messages, settings):
+def _question(text: str) -> dict:
+    return {"role": "user", "content": text.strip() or "Начни с первого вопроса."}
+
+
+def _context(mode: str, task: dict, stage: int = 0, retries: int = 0) -> dict:
+    return {
+        "mode": mode,
+        "task": task,
+        "current_stage": STAGES[stage] if mode == "defend" else None,
+        "next_stage": STAGES[stage + 1] if mode == "defend" and stage < 2 else "summary",
+        "last_attempt": retries == 1,
+    }
+
+
+def _review_messages(context, history, draft: TutorDraft) -> list[dict]:
+    return [
+        {"role": "system", "content": GUARD_POLICY},
+        {
+            "role": "user",
+            "content": json.dumps(
+                {"context": context, "history": history, "draft": draft.model_dump()},
+                ensure_ascii=False,
+            ),
+        },
+    ]
+
+
+def _check_prompt(tokens: int, limit: int) -> None:
+    if tokens > limit:
+        raise HTTPException(
+            413, f"Контекст превышает лимит в {limit} токенов. Сократи код или начни новый диалог."
+        )
+
+
+def _prepare_request(settings: ai_config.AISettings, context: dict, history: list[dict]):
+    model_messages = [
+        {"role": "system", "content": TUTOR_POLICY},
+        {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
+        *history,
+    ]
+    tutor = settings.limited_model(settings.main)
+    guard = settings.limited_model(settings.guard)
+    prompt_tokens = chat_tokens(tutor.model, model_messages)
+    _check_prompt(prompt_tokens, settings.max_context_tokens)
+    # Include the reviewer's instructions and serialized chat before spending anything.
+    review_base = _review_messages(context, history, TutorDraft(reply=" "))
+    remaining = settings.max_context_tokens - chat_tokens(guard.model, review_base)
+    if remaining < 128:
+        raise HTTPException(413, "Не хватает места для проверки ответа. Сократи код или начни новый диалог.")
+    tutor.max_output_tokens = min(tutor.max_output_tokens, remaining)
+    return tutor, guard, model_messages, prompt_tokens
+
+
+async def _call(db, student_id, request_id, purpose, model, messages, settings, prompt_tokens):
     failure = None
     try:
         result = await asyncio.wait_for(
@@ -275,15 +330,24 @@ async def _call(db, student_id, request_id, purpose, model, messages, settings):
     usage = result.get("usage") or {}
     if not isinstance(usage, dict):
         usage = {}
-    estimated = not all(
-        type(usage.get(k)) is int and usage[k] >= 0 for k in ("prompt_tokens", "completion_tokens")
-    )
-    input_tokens = (
-        len(json.dumps(messages, ensure_ascii=False).encode()) + 1024
-        if estimated
-        else usage["prompt_tokens"]
-    )
-    output_tokens = model.max_output_tokens if estimated else usage["completion_tokens"]
+    try:
+        content = result["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        content = None
+    reported_in = usage.get("prompt_tokens")
+    reported_out = usage.get("completion_tokens")
+    has_input = type(reported_in) is int and reported_in >= 0
+    has_output = type(reported_out) is int and reported_out >= 0
+    estimated = not (has_input and has_output)
+    input_tokens = reported_in if has_input else prompt_tokens
+    if has_output:
+        output_tokens = reported_out
+    elif isinstance(content, str):
+        # Record usage before yielding control again, even if the caller disconnects.
+        output_tokens = text_tokens(model.model, content)
+    else:
+        # A transport failure may conceal a completed generation.
+        output_tokens = model.max_output_tokens
     db.execute(
         """INSERT INTO ai_usage (student_id, request_id, purpose, model, input_tokens,
         output_tokens, estimated, cost, outcome, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -307,13 +371,12 @@ async def _call(db, student_id, request_id, purpose, model, messages, settings):
         if isinstance(failure, asyncio.CancelledError):
             raise failure
         raise HTTPException(502, "Модель недоступна; расходы запроса учтены по оценке") from failure
-    try:
-        content = result["choices"][0]["message"]["content"]
-        if not isinstance(content, str) or len(content.encode()) > settings.max_reply_bytes:
-            raise ValueError("invalid content")
-        return content
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
-        raise HTTPException(502, "Модель вернула некорректный ответ") from exc
+    if not isinstance(content, str):
+        raise HTTPException(502, "Модель вернула некорректный ответ")
+    _check_prompt(input_tokens, settings.max_context_tokens)
+    if output_tokens > model.max_output_tokens:
+        raise HTTPException(502, "Ответ модели превысил лимит токенов")
+    return content
 
 
 def _reserve(db, student_id, request_id, session_id, amount):
@@ -427,32 +490,16 @@ async def send_message(db, student_id: str, session_id: str, body: MessageReques
     if len(messages) >= settings.max_turns * 2:
         raise HTTPException(409, "Достигнут лимит диалога; начни новый")
     stage = session["stage"]
-    context = {
-        "mode": session["mode"],
-        "task": json.loads(session["context_json"]),
-        "current_stage": STAGES[stage] if session["mode"] == "defend" else None,
-        "next_stage": STAGES[stage + 1] if session["mode"] == "defend" and stage < 2 else "summary",
-        "last_attempt": session["retries"] == 1,
-    }
+    context = _context(session["mode"], json.loads(session["context_json"]), stage, session["retries"])
     if body.student_code is not None and session["mode"] != "defend":
         context["task"]["code"] = body.student_code
-    history = messages + [
-        {"role": "user", "content": body.text.strip() or "Начни с первого вопроса."}
-    ]
-    model_messages = [
-        {"role": "system", "content": TUTOR_POLICY},
-        {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
-        *history,
-    ]
-    prompt_bytes = len(json.dumps(model_messages, ensure_ascii=False).encode())
-    if prompt_bytes > settings.max_context_bytes:
-        raise HTTPException(413, "Диалог слишком большой; начни новый")
-    # UTF-8 bytes plus a margin conservatively bound input tokens; reserve both calls.
-    guard_budget = (
-        settings.max_context_bytes + settings.max_reply_bytes + len(GUARD_POLICY.encode()) + 2048
+    history = messages + [_question(body.text)]
+    tutor, guard, model_messages, prompt_tokens = await asyncio.to_thread(
+        _prepare_request, settings, context, history
     )
-    reserve = cost(settings.main, prompt_bytes + 1024, settings.main.max_output_tokens)
-    reserve += cost(settings.guard, guard_budget, settings.guard.max_output_tokens)
+    # The final review includes a draft of unknown length and may use a different vocabulary.
+    reserve = cost(tutor, prompt_tokens, tutor.max_output_tokens)
+    reserve += cost(guard, settings.max_context_tokens, guard.max_output_tokens)
     if not db.execute(
         "UPDATE ai_sessions SET busy = 1 WHERE id = ? AND busy = 0", (session_id,)
     ).rowcount:
@@ -473,7 +520,7 @@ async def send_message(db, student_id: str, session_id: str, body: MessageReques
         raise
     try:
         raw = await _call(
-            db, student_id, body.request_id, "tutor", settings.main, model_messages, settings
+            db, student_id, body.request_id, "tutor", tutor, model_messages, settings, prompt_tokens
         )
         draft = TutorDraft.model_validate_json(raw)
         has_answer = bool(body.text.strip()) and bool(messages)
@@ -484,19 +531,12 @@ async def send_message(db, student_id: str, session_id: str, body: MessageReques
             or draft.evidence not in body.text
         ):
             raise HTTPException(502, "Оценка модели не подтверждена ответом студента")
-        review_messages = [
-            {"role": "system", "content": GUARD_POLICY},
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {"context": context, "history": history, "draft": draft.model_dump()},
-                    ensure_ascii=False,
-                ),
-            },
-        ]
+        review_messages = _review_messages(context, history, draft)
+        review_tokens = await asyncio.to_thread(chat_tokens, guard.model, review_messages)
+        _check_prompt(review_tokens, settings.max_context_tokens)
         review = GuardVerdict.model_validate_json(
             await _call(
-                db, student_id, body.request_id, "guard", settings.guard, review_messages, settings
+                db, student_id, body.request_id, "guard", guard, review_messages, settings, review_tokens
             )
         )
         if not review.allow:

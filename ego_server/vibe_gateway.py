@@ -76,6 +76,36 @@ def open_management_client(config: VibeSettings) -> httpx.Client:
     )
 
 
+def management_status(pilot: VibeSettings | None) -> str:
+    """Verify access to the management API without provisioning a key or calling a model."""
+    if pilot is None:
+        return "unconfigured"
+    try:
+        with open_management_client(pilot) as client:
+            response = client.get(
+                _KEYS,
+                params={"metadata_cogito_instance": pilot.instance, "redact_values": True, "limit": 1},
+                timeout=2.0,
+            )
+            if response.status_code in (401, 403):
+                return "denied"
+            if response.status_code != 200:
+                return "unavailable"
+            data = response.json()
+    except httpx.TimeoutException:
+        return "timeout"
+    except httpx.HTTPError:
+        return "unavailable"
+    except ValueError:
+        return "invalid_response"
+    if isinstance(data, dict) and (
+        isinstance(data.get("virtual_keys"), list)
+        or (data.get("virtual_keys") is None and data.get("total_count") == 0)
+    ):
+        return "available"
+    return "invalid_response"
+
+
 def revoke_student_key(pilot: VibeSettings, student_id: str) -> None:
     """Deactivate an existing virtual key without provisioning one for an unserved student."""
     with open_management_client(pilot) as client:

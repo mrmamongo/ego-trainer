@@ -86,6 +86,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     EGO_BIND_HOST=0.0.0.0 \
     EGO_BIND_PORT=8000 \
     EGO_UVICORN_WORKERS=1 \
+    TIKTOKEN_CACHE_DIR=/usr/local/share/tiktoken \
     EGO_COLLAB_ENABLED=true
 
 RUN groupadd --gid 10001 ego \
@@ -96,6 +97,9 @@ RUN groupadd --gid 10001 ego \
 COPY --from=builder /wheels /wheels
 RUN pip install --no-index --find-links=/wheels "ego-trainer[server,mcp,collab]" \
     && rm -rf /wheels
+
+# Cache verified vocabularies at build time, before dropping privileges.
+RUN python -c "import tiktoken; [tiktoken.get_encoding(name) for name in ('o200k_base', 'cl100k_base')]"
 
 # Expose the FastAPI port.
 EXPOSE 8000

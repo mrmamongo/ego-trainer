@@ -15,13 +15,20 @@
   type Report = {
     image: string | null; versions: string[]; extension: {version:string;sha256:string;published_at:string} | null;
     revocations: {username:string;user_id:string;status:string;role:string}[]; waiting:number; valid:boolean;
-    supports_policy:boolean; gateway:boolean; collab:boolean; last_inference:string | null;
+    supports_policy:boolean; gateway:boolean; gateway_status?:string; collab:boolean; last_inference:string | null;
     releases: {id:number;name:string;previous_image:string;image:string;projects:string[];vsix:string|null;state:string;created_at:string}[];
   };
   let report = $state<Report>();
   let error = $state('');
   let busy = $state(false);
   let probes = $state<string[]>([]);
+  const gatewayLabels: Record<string, string> = {
+    unconfigured: 'не настроен', available: 'API управления доступен', denied: 'доступ запрещён',
+    timeout: 'нет ответа за 2 с', unavailable: 'API управления недоступен',
+    invalid_response: 'неожиданный ответ API',
+  };
+  const gatewayLabel = $derived(gatewayLabels[report?.gateway_status ?? ''] ??
+    (report?.gateway ? 'настроен, связь не проверена' : 'не настроен'));
   const states: Record<string,string> = {
     running:'Выполняется', published:'Опубликовано', rolled_back:'Выполнен откат',
     failed:'Ошибка', interrupted:'Прервано',
@@ -52,7 +59,7 @@
     <div class="admin-actions">
       <Button variant="outline" onclick={showQueue}>Защиты и разборы · {report.waiting}</Button>
       <Button variant="outline" disabled={!report.revocations.length} aria-expanded={showKeys} onclick={()=>showKeys=!showKeys}>Отзыв ключей · {report.revocations.length}</Button>
-      <Button variant="outline" onclick={()=>go('models')}>Bifrost · {report.gateway ? 'настроен' : 'выключен'}</Button>
+      <Button variant="outline" onclick={()=>go('models')}>Bifrost · {gatewayLabel}</Button>
     </div>
     {#if showKeys}
       <div class="admin-actions">
@@ -68,6 +75,12 @@
         <dt>SHA-256</dt><dd>{report.valid ? 'Проверен' : 'Требуется проверка'} · {report.extension?.sha256 || '—'}</dd>
         <dt>Сохранённые VSIX</dt><dd>{report.versions.join(', ') || '—'}</dd>
         <dt>Профили Pi</dt><dd>{report.supports_policy ? 'Поддерживаются' : 'Нужна версия 0.2.18 или новее'}</dd>
+        <dt>Подключение Bifrost</dt>
+        <dd>{#if report.gateway}
+          Проверяем доступ к управлению ключами. Ответ модели можно проверить в реестре.
+        {:else}
+          На сервере не задан EGO_VIBE. Для персональных ключей Pi нужен шлюз. Тьютор может работать напрямую.
+        {/if}</dd>
         <dt>Комнаты IDE</dt><dd>{report.collab ? 'Включены' : 'Выключены'}</dd>
         <dt>Последний ответ тьютора</dt><dd>{report.last_inference ? dateTime(report.last_inference) : 'Нет данных'}</dd>
       </dl>

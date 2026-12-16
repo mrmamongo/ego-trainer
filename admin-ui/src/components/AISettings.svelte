@@ -59,15 +59,18 @@
               {/if}
               <div class="pricing"><h4>Стоимость за миллион токенов</h4><div class="price-fields"><label class="admin-field">Вход, USD<input type="number" min="0" step="any" bind:value={model.input_usd_per_million} required /></label><label class="admin-field">Выход, USD<input type="number" min="0" step="any" bind:value={model.output_usd_per_million} required /></label></div></div>
               </fieldset>
-              <details class="model-options"><summary>Параметры ответа</summary><div><label class="admin-field">Максимум выходных токенов<input type="number" min="128" max="4096" bind:value={model.max_output_tokens} required /></label><label class="admin-toggle"><input type="checkbox" bind:checked={model.json_mode} /><span>API поддерживает JSON mode</span></label></div></details>
+              <p class="admin-subtitle">До {Math.min(config.max_reply_tokens, model.max_output_tokens).toLocaleString('ru-RU')} токенов на ответ с учётом общего лимита.</p>
+              <details class="model-options"><summary>Параметры ответа</summary><div><label class="admin-field">Лимит модели, токены<input type="number" min="128" max="65536" bind:value={model.max_output_tokens} required /></label><label class="admin-toggle"><input type="checkbox" bind:checked={model.json_mode} /><span>API поддерживает JSON mode</span></label></div></details>
             </Card>
           {/each}
         </div>
         <div class="admin-panel price-fields">
           <label class="admin-field">Тайм-аут, с<input type="number" min="1" max="120" bind:value={config.timeout_seconds} required /></label>
           <label class="admin-field">Ходов в диалоге<input type="number" min="6" max="40" bind:value={config.max_turns} required /></label>
-          <label class="admin-field">Контекст, байт<input type="number" min="8000" max="128000" bind:value={config.max_context_bytes} required /></label>
-          <label class="admin-field">Ответ, байт<input type="number" min="1000" max="32000" bind:value={config.max_reply_bytes} required /></label>
+          <label class="admin-field">Контекст, токены<input type="number" min="1024" max="1048576" bind:value={config.max_context_tokens} required /></label>
+          <label class="admin-field">Ответ, токены<input type="number" min="128" max="65536" bind:value={config.max_reply_tokens} required /></label>
+          <p class="admin-subtitle">В лимит каждого запроса входят инструкции, задание, код и история. Проверяющая модель также получает черновик ответа.</p>
+          <p class="admin-subtitle">У каждой модели действует меньший из двух лимитов ответа. До отправки число токенов оценивается локально, расходы считаются по данным провайдера.</p>
         </div>
       </fieldset>
       <div class="admin-save-bar"><p>{dirty ? 'Есть несохранённые изменения' : 'Настройки моделей применяются к новым запросам'}</p><Button disabled={busy || !dirty} type="submit">{busy ? 'Сохраняю…' : 'Сохранить настройки'}</Button></div>

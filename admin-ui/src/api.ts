@@ -390,7 +390,7 @@ export interface AIModelConfig {
 }
 export interface AIConfig {
     enabled: boolean; main: AIModelConfig; guard: AIModelConfig;
-    timeout_seconds: number; max_context_bytes: number; max_reply_bytes: number; max_turns: number;
+    timeout_seconds: number; max_context_tokens: number; max_reply_tokens: number; max_turns: number;
 }
 export function getAISettings(): Promise<AIConfig> { return request('GET', '/admin/ai/settings'); }
 export function saveAISettings(config: AIConfig): Promise<AIConfig> { return request('PUT', '/admin/ai/settings', config); }
