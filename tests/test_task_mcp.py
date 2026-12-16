@@ -327,6 +327,8 @@ def test_http_bearer_is_bound_to_mcp_and_upstream_identity(env, monkeypatch):
 
 
 def test_ai_rest_and_teacher_understanding_coexist_with_mcp_oauth(env):
+    from tests.conftest import assign_test_mentor
+
     server, client, _, _, _ = env
     token = auth.create_token(user_id="u1", username="teacher", role="admin")
     headers = {"Authorization": "Bearer " + token}
@@ -347,6 +349,9 @@ def test_ai_rest_and_teacher_understanding_coexist_with_mcp_oauth(env):
     conn.execute("UPDATE students SET role='mentor' WHERE id='u1'")
     conn.commit()
     conn.close()
+    with pytest.raises(Exception, match="403"):
+        run_tool(server, "get_student_understanding", {"student_id": "u2"})
+    assign_test_mentor("u1", "u2")
     result = run_tool(server, "get_student_understanding", {"student_id": "u2"})
     assert result[0]["understanding"] == "confirmed"
     assert result[0]["evidence"][0]["quote"] == "independent new example"

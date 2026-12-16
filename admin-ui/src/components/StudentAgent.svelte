@@ -1,32 +1,40 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { studentAgentAccess, studentAgentBehavior, type AgentAccess, type AgentBehavior } from '../api';
+  import { request, type AgentAccess } from '../api';
   import Button from '../lib/components/ui/button/Button.svelte';
+  import PolicyPicker from './PolicyPicker.svelte';
 
   let { studentId }: { studentId: string } = $props();
-  let access = $state<AgentAccess | null>(null);
-  let behavior = $state<AgentBehavior | null>(null);
+  type Access = AgentAccess & { has_key: boolean; suspended: boolean; reset_at: string | null };
+  const endpoint = $derived('/admin/vibe/students/' + encodeURIComponent(studentId));
+  let access = $state<Access | null>(null);
   let enabled = $state(false);
   let models = $state<string[]>([]);
   let limit = $state<number | undefined>();
+  let period = $state<number | undefined>();
   let accessBusy = $state(false);
-  let behaviorBusy = $state(false);
   let accessError = $state('');
-  let behaviorError = $state('');
   let accessNotice = $state('');
-  let behaviorNotice = $state('');
+  const remaining = $derived(access && access.token_limit != null && access.tokens_used != null
+    ? Math.max(0, access.token_limit - access.tokens_used) : null);
 
-  function showAccess(value: AgentAccess) {
+  function showAccess(value: Access) {
     access = value;
     enabled = value.enabled;
     models = value.models.filter(model => value.model_options.includes(model));
     limit = value.token_limit ?? undefined;
+    period = hours(value.window);
+  }
+
+  function hours(duration: string | null): number | undefined {
+    const match = /^(\d+)h(?:0m(?:0s)?)?$/.exec(duration || '');
+    return match ? Number(match[1]) : undefined;
   }
 
   async function loadAccess() {
     accessBusy = true;
     accessError = '';
-    try { showAccess(await studentAgentAccess(studentId)); }
+    try { showAccess(await request<Access>('GET', endpoint + '/access')); }
     catch (e) { accessError = (e as Error).message; }
     finally { accessBusy = false; }
   }
@@ -41,35 +49,30 @@
     }
     accessBusy = true;
     try {
-      showAccess(await studentAgentAccess(studentId, enabled
-        ? { enabled: true, models, token_limit: limit! }
+      showAccess(await request<Access>('PUT', endpoint + '/access', enabled
+        ? { enabled: true, models, token_limit: limit, window_hours: period !== hours(access.window) ? period : undefined }
         : { enabled: false }));
       accessNotice = 'Доступ обновлён.';
     } catch (e) { accessError = (e as Error).message; }
     finally { accessBusy = false; }
   }
 
-  async function loadBehavior() {
-    behaviorBusy = true;
-    behaviorError = '';
-    try { behavior = await studentAgentBehavior(studentId); }
-    catch (e) { behaviorError = (e as Error).message; }
-    finally { behaviorBusy = false; }
-  }
-
-  async function saveBehavior(event: SubmitEvent) {
-    event.preventDefault();
-    if (!behavior || behaviorBusy) return;
-    behaviorBusy = true;
-    behaviorError = behaviorNotice = '';
+  async function changeKey(action: 'rotate' | 'revoke') {
+    if (accessBusy || !access?.has_key) return;
+    const warning = action === 'rotate'
+      ? 'Перевыпустить ключ? Старый ключ перестанет работать. Расход сохранится.'
+      : 'Отозвать ключ? Доступ ученика отключится и копии старого ключа перестанут работать.';
+    if (!confirm(warning)) return;
+    accessBusy = true;
+    accessError = accessNotice = '';
     try {
-      behavior = await studentAgentBehavior(studentId, { ...behavior });
-      behaviorNotice = 'Настройки агента сохранены.';
-    } catch (e) { behaviorError = (e as Error).message; }
-    finally { behaviorBusy = false; }
+      showAccess(await request<Access>('POST', endpoint + '/key/' + action));
+      accessNotice = action === 'rotate' ? 'Ключ перевыпущен. Ученик получит его в кабинете.' : 'Ключ отозван.';
+    } catch (e) { accessError = (e as Error).message; }
+    finally { accessBusy = false; }
   }
 
-  onMount(() => { void loadAccess(); void loadBehavior(); });
+  onMount(() => { void loadAccess(); });
 </script>
 
 <section class="admin-stack" aria-labelledby="student-agent-title">
@@ -90,9 +93,18 @@
               {/each}
             </fieldset>
             <label class="admin-field">Общий лимит токенов<input type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" bind:value={limit} required /></label>
+            <label class="admin-field">Период, часов<input type="number" min="1" max="87600" step="1" bind:value={period} required /></label>
           {/if}
           {#if access.window}<p class="admin-subtitle">Окно учёта {access.window}{access.tokens_used !== null ? ` · использовано ${access.tokens_used.toLocaleString('ru-RU')} токенов` : ''}</p>{/if}
+          {#if remaining !== null}<p class="admin-subtitle">Осталось {remaining.toLocaleString('ru-RU')} токенов{access.reset_at ? ` · сброс ${new Date(access.reset_at).toLocaleString('ru-RU')}` : ''}</p>{/if}
           <Button type="submit" disabled={accessBusy}>{accessBusy ? 'Сохраняю…' : 'Сохранить доступ'}</Button>
+          {#if access.has_key}
+            <div class="key-actions">
+              <Button type="button" variant="outline" onclick={() => changeKey('rotate')} disabled={!access.enabled}>Перевыпустить ключ</Button>
+              <Button type="button" variant="destructive" onclick={() => changeKey('revoke')}>Отозвать ключ</Button>
+            </div>
+          {/if}
+          <Button type="button" variant="ghost" onclick={loadAccess}>Обновить расход</Button>
         </fieldset>
       {:else if access}
         <p class="admin-notice">Bifrost не настроен. Доступ и квоты можно задать после подключения шлюза.</p>
@@ -100,22 +112,7 @@
       {:else}<Button type="button" variant="outline" onclick={loadAccess}>Повторить</Button>{/if}
     </form>
 
-    <form class="admin-panel agent-card" onsubmit={saveBehavior}>
-      <h3>Поведение агента в Cogito</h3>
-      {#if behaviorError}<p class="admin-notice error" role="alert">{behaviorError}</p>{/if}
-      {#if behaviorNotice}<p class="admin-notice" role="status">{behaviorNotice}</p>{/if}
-      {#if behavior}
-        <fieldset disabled={behaviorBusy}>
-          <label class="admin-field">Инструкции для агента<textarea rows="4" maxlength="4000" bind:value={behavior.instructions}></textarea></label>
-          <label class="admin-toggle"><input type="checkbox" bind:checked={behavior.require_read_approval} /> Запрашивать разрешение на чтение файлов</label>
-          <label class="admin-toggle"><input type="checkbox" bind:checked={behavior.allow_edits} /> Разрешить предлагать правки</label>
-          <label class="admin-toggle"><input type="checkbox" bind:checked={behavior.allow_skills} /> Разрешить skills проекта</label>
-          <label class="admin-toggle"><input type="checkbox" bind:checked={behavior.allow_docs_mcp} /> Разрешить поиск в документации через MCP</label>
-          <Button type="submit" disabled={behaviorBusy}>{behaviorBusy ? 'Сохраняю…' : 'Сохранить поведение'}</Button>
-        </fieldset>
-      {:else if behaviorBusy}<p class="admin-subtitle" role="status">Загружаю настройки…</p>
-      {:else}<Button type="button" variant="outline" onclick={loadBehavior}>Повторить</Button>{/if}
-    </form>
+    <PolicyPicker {studentId} />
   </div>
 </section>
 
@@ -127,4 +124,5 @@
   .agent-models { gap: 6px; }
   .agent-models legend { margin-bottom: 6px; font-weight: 600; }
   .admin-toggle { overflow-wrap: anywhere; }
+  .key-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 </style>

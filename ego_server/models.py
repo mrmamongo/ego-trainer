@@ -107,6 +107,12 @@ class ProgressPush(BaseModel):
 class ProgressRow(BaseModel):
     student_id: str
     solution_hash: str | None = None
+    effective_version: str | None = None
+    credited: bool | None = None
+    review_status: str | None = None
+    manual_credit: bool = False
+    defense_required: bool | None = None
+    review_comment: str | None = None
     task_id: str
     version: str
     status: str
@@ -276,6 +282,7 @@ class SyncTasksRequest(BaseModel):
 
     path: str  # local filesystem path or file:// URL
     source: str = Field(default="manual", pattern="^(manual|cron|startup)$")
+    expected_plan: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class SyncResultDTO(BaseModel):
@@ -327,6 +334,7 @@ class StudentSummaryDTO(BaseModel):
     tasks_passed: int
     tasks_partial: int
     tasks_failed: int
+    tasks_defense: int = 0
     last_activity: str | None = None
 
 
@@ -392,6 +400,7 @@ class CatalogTaskDTO(BaseModel):
     version: str
     breaking: bool = False
     md_path: str
+    challenge_stage: int | None = None
     folder_id: str | None = None
     project_id: str | None = None
 
@@ -433,6 +442,17 @@ class CatalogDTO(BaseModel):
 # === Task Studio read (GET /admin/tasks/{task_id}/studio) ===
 
 
+class ChallengeStudioDTO(BaseModel):
+    """Teacher-only project sources for a read-only challenge stage."""
+
+    stage: int
+    name: str
+    workspace: ChallengeWorkspaceDTO
+    starter: dict[str, str]
+    solution: dict[str, str]
+    stage_solution: dict[str, str]
+
+
 class TaskStudioDTO(BaseModel):
     """Canonical task content for the Task Studio read view.
 
@@ -466,6 +486,7 @@ class TaskStudioDTO(BaseModel):
     version_policy: str | None = None
     writable: bool = False
     read_only_reason: str = ""
+    challenge: ChallengeStudioDTO | None = None
 
 
 # === Task Studio validate (POST /admin/tasks/{task_id}/studio/validate) ===
@@ -570,6 +591,8 @@ class ProjectDTO(BaseModel):
 
     id: str
     name: str
+    course_id: str | None = None
+    course_name: str | None = None
     order: int = 0
     recommended_after: RecommendedAfterDTO | None = None
     readiness: ReadinessDTO | None = None

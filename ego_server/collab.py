@@ -23,20 +23,26 @@ import logging
 import re
 import secrets
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import NamedTuple
 from urllib.parse import parse_qs
 
+import jwt
 import y_py as Y
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from pydantic import BaseModel
 from starlette.responses import PlainTextResponse
 from starlette.types import Receive, Scope, Send
 from ypy_websocket import WebsocketServer, YRoom
-from ypy_websocket.asgi_server import ASGIServer
+from ypy_websocket.asgi_server import ASGIWebsocket
 
-from ego_server import config, db
+from ego_server import accounts, config, db
+from ego_server.admin_audit import audit
+from ego_server.catalog_visibility import ACTIVE_TASK_FILTER
+from ego_server.learning import require_task_access
 from ego_server.auth import decode_token
 from ego_server.deps import CurrentUser, require_role
 
@@ -68,9 +74,9 @@ def parse_room(name: str) -> RoomSpec:
     Грамматика: ``scenario:taskId:fileKey``, где scenario —
     studio|defense|pair|share. Для studio/defense/pair taskId — это id задачи
     (``[A-Za-z0-9._-]{1,64}``, существование в БД проверяется отдельно в
-    ``_task_exists``); для share «taskId»-слот занимает непрозрачный id
+    ``_require_task``); для share «taskId»-слот занимает непрозрачный id
     share-комнаты (``[A-Za-z0-9_-]{16,64}``, существование/active — в
-    ``_share_room_row``). fileKey — markdown|solution_py|tests_py для studio
+    ``_check_room``). fileKey — markdown|solution_py|tests_py для studio
     и ``[A-Za-z0-9_-]{1,64}`` для остальных сценариев.
     """
     parts = name.split(":")
@@ -93,11 +99,7 @@ def parse_room(name: str) -> RoomSpec:
 
 
 def room_allowed(user: dict, spec: RoomSpec) -> bool:
-    """Scenario ACL. ``user`` — свежие из БД клеймы (см. ``_ws_user``).
-
-    share-комнаты дополнительно проверяются на active в ``_handshake_allowed``:
-    ссылка = capability, доступа «по списку задач» нет.
-    """
+    """Gate the scenario before checking the course and any invitation."""
     role = user.get("role", "")
     if spec.scenario == "studio":
         return role in ("mentor", "admin")
@@ -109,64 +111,95 @@ def room_allowed(user: dict, spec: RoomSpec) -> bool:
 # === Auth для ws-хендшейка ===
 
 
-def _ws_user(token: str | None) -> dict | None:
-    """Проверить JWT и вернуть свежие из БД клеймы пользователя, либо None.
+def _require_task(conn: sqlite3.Connection, user: dict, task_id: str) -> None:
+    if not conn.execute(
+        f"SELECT 1 FROM tasks WHERE id=? AND {ACTIVE_TASK_FILTER}", (task_id,)
+    ).fetchone():
+        raise HTTPException(404, "Задача недоступна")
+    require_task_access(conn, user, task_id)
 
-    Повторяет логику ``ego_server.deps.get_current_user``, но с коротким
-    sqlite-соединением: у сырого ASGI-хендшейка нет FastAPI-зависимостей.
-    """
-    if not token:
-        return None
-    try:
-        claims = decode_token(token)
-    except Exception:  # noqa: BLE001 — любая ошибка токена = отказ
-        return None
-    try:
-        conn = db.get_connection()
-    except Exception:  # noqa: BLE001 — БД недоступна
-        return None
-    try:
-        row = conn.execute(
-            "SELECT id, username, role FROM students WHERE id=?", (claims.get("sub"),)
+
+def _check_room(
+    conn: sqlite3.Connection, user: dict, spec: RoomSpec, *, reset: bool = False,
+) -> sqlite3.Row | None:
+    """Apply the same account, course and link rules to REST and live editors."""
+    if not room_allowed(user, spec):
+        raise HTTPException(403, "Нет доступа к этой комнате")
+    share = None
+    task_id = spec.task_id
+    if spec.scenario == "share":
+        share = conn.execute(
+            "SELECT r.id, r.task_id, r.title, r.created_by, r.active FROM collab_share_rooms r "
+            "LEFT JOIN collab_expiry e ON r.id=e.room_id "
+            "WHERE r.id=? AND r.active=1 AND (e.expires_at IS NULL OR e.expires_at>?)",
+            (spec.task_id, _now_iso()),
         ).fetchone()
-    except Exception:  # noqa: BLE001
-        return None
-    finally:
-        conn.close()
-    if row is None:
-        return None
-    # Привилегии берём из текущего состояния БД, а не из клеймов JWT.
-    return {**claims, "username": row["username"], "role": row["role"]}
+        if share is None:
+            raise HTTPException(404, "Комната закрыта")
+        if reset and user["role"] != "admin" and user["sub"] != share["created_by"]:
+            raise HTTPException(403, "Требуются права владельца комнаты")
+        task_id = share["task_id"]
+    _require_task(conn, user, task_id)
+    return share
 
 
-def _task_exists(task_id: str) -> bool:
-    """Существует ли задача с таким id в таблице tasks."""
+def _validate_connection(conn: sqlite3.Connection, claims: dict, spec: RoomSpec) -> None:
+    if claims.get("exp", 0) <= time.time():
+        raise HTTPException(401, "Сеанс завершён")
+    _check_room(conn, accounts.authenticated_user(conn, claims), spec)
+
+
+def _check_connections(sessions: list[tuple[dict, RoomSpec]]) -> list[tuple[int, str] | None]:
+    """One read connection per batch. Only claims and room names cross threads."""
+    results = []
     try:
-        conn = db.get_connection()
-    except Exception:  # noqa: BLE001
-        return False
-    try:
-        return (
-            conn.execute("SELECT 1 FROM tasks WHERE id=? LIMIT 1", (task_id,)).fetchone()
-            is not None
-        )
-    except Exception:  # noqa: BLE001
-        return False
-    finally:
-        conn.close()
+        with contextlib.closing(db.get_connection()) as conn:
+            for claims, spec in sessions:
+                try:
+                    _validate_connection(conn, claims, spec)
+                except HTTPException as error:
+                    results.append((4000 + error.status_code, str(error.detail)))
+                else:
+                    results.append(None)
+    except sqlite3.Error:
+        log.exception("collab: не удалось проверить права участников")
+        return [(4410, "Не удалось проверить доступ")] * len(sessions)
+    return results
 
 
-def share_room_row(room_id: str) -> sqlite3.Row | None:
-    """Активная share-комната по её непрозрачному id (или None)."""
-    conn = db.get_connection()
-    try:
-        return conn.execute(
-            "SELECT id, task_id, title, created_by, active FROM collab_share_rooms "
-            "WHERE id=? AND active=1 LIMIT 1",
-            (room_id,),
-        ).fetchone()
-    finally:
-        conn.close()
+class _CollabConnection(ASGIWebsocket):
+    """Stop idle readers as well as future messages, preserving YRoom's cleanup path."""
+
+    def __init__(self, receive: Receive, send: Send, path: str, claims: dict, spec: RoomSpec):
+        super().__init__(receive, send, path)
+        self.claims = claims
+        self.spec = spec
+        self.denied: tuple[int, str] | None = None
+        self._reading: CancelScope | None = None
+        self.finished = asyncio.Event()
+
+    def disconnect(self, code: int, reason: str) -> None:
+        if self.denied is None:
+            self.denied = code, reason
+            if self._reading:
+                self._reading.cancel()
+
+    async def recv(self) -> bytes:
+        if self.denied is None:
+            with CancelScope() as reader:
+                self._reading = reader
+                try:
+                    frame = await super().recv()
+                    if self.denied is None:
+                        return frame
+                finally:
+                    self._reading = None
+        # The Yjs iterator removes this participant and snapshots the last departure.
+        raise StopAsyncIteration
+
+    async def send(self, message: bytes) -> None:
+        if self.denied is None:
+            await super().send(message)
 
 
 def _token_from_scope(scope: dict) -> str | None:
@@ -202,25 +235,35 @@ def _now_iso() -> str:
 
 
 def _save_snapshot(room_name: str, ydoc: Y.YDoc) -> None:
-    """Upsert Y-state и плоского текста комнаты в ``collab_snapshots``."""
+    with contextlib.closing(db.get_connection()) as conn, conn:
+        _write_snapshot(conn, room_name, ydoc)
+
+
+def _write_snapshot(conn: sqlite3.Connection, room_name: str, ydoc: Y.YDoc) -> None:
+    """Store the previous version and current Y state in the caller's transaction."""
     ystate = bytes(Y.encode_state_as_update(ydoc))
     text = str(ydoc.get_text("content"))
-    conn = db.get_connection()
-    try:
-        conn.execute(
-            """
-            INSERT INTO collab_snapshots (room, ystate, text, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(room) DO UPDATE SET
-              ystate=excluded.ystate,
-              text=excluded.text,
-              updated_at=excluded.updated_at
-            """,
-            (room_name, ystate, text, _now_iso()),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    conn.execute(
+        """INSERT INTO collab_history(room,text,saved_at)
+           SELECT room,text,updated_at FROM collab_snapshots WHERE room=? AND text<>?""",
+        (room_name, text),
+    )
+    conn.execute(
+        """DELETE FROM collab_history WHERE room=? AND id NOT IN
+           (SELECT id FROM collab_history WHERE room=? ORDER BY id DESC LIMIT 25)""",
+        (room_name, room_name),
+    )
+    conn.execute(
+        """
+        INSERT INTO collab_snapshots (room, ystate, text, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(room) DO UPDATE SET
+          ystate=excluded.ystate,
+          text=excluded.text,
+          updated_at=excluded.updated_at
+        """,
+        (room_name, ystate, text, _now_iso()),
+    )
 
 
 def _load_snapshot(room_name: str) -> tuple[bytes, str, str] | None:
@@ -264,6 +307,35 @@ class CollabWebsocketServer(WebsocketServer):
         super().__init__(*args, **kwargs)  # type: ignore[arg-type]
         # Имена комнат, уже политых из снапшота.
         self._hydrated: set[str] = set()
+        self.connections: set[_CollabConnection] = set()
+
+    async def monitor_access(self) -> None:
+        """One cadence for every connection, independent of traffic and snapshot frequency."""
+        while True:
+            await asyncio.sleep(_ACCESS_INTERVAL)
+            peers = [peer for peer in self.connections if peer.denied is None]
+            if not peers:
+                continue
+            denied = await asyncio.to_thread(
+                _check_connections, [(peer.claims, peer.spec) for peer in peers],
+            )
+            for peer, failure in zip(peers, denied, strict=True):
+                if failure is not None:
+                    peer.disconnect(*failure)
+
+    async def close_invitation(self, room_id: str) -> None:
+        peers = [
+            peer for peer in self.connections
+            if peer.spec.scenario == "share" and peer.spec.task_id == room_id
+        ]
+        for peer in peers:
+            peer.disconnect(4404, "Комната закрыта")
+        if peers:
+            # The invitation was already revoked in SQLite. Never hold the write
+            # transaction while the last client flushes the room's snapshot.
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(3):
+                    await asyncio.gather(*(peer.finished.wait() for peer in peers))
 
     async def get_room(self, name: str) -> YRoom:
         room = await super().get_room(name)
@@ -284,12 +356,8 @@ class CollabWebsocketServer(WebsocketServer):
     def delete_room(self, *, name: str | None = None, room: YRoom | None = None) -> None:
         """Сохранить снапшот и убрать комнату из реестра (любой путь вызова).
 
-        В отличие от ``WebsocketServer.delete_room`` мы НЕ вызываем
-        ``room.stop()``: он выставляет ``room._task_group = None``, а
-        ``_broadcast_updates`` (задача того же task group'а) после этого
-        падает с AttributeError на ``cancel_scope`` — гонка внутри
-        ypy-websocket 0.12.4. Task group комнаты будет отменён вызывающей
-        стороной (``_serve`` отменяет свой scope сразу после автоочистки).
+        В ypy-websocket 0.12.4 room.stop() обнуляет внутреннюю группу
+        задач раньше завершения рассылки. Отменяем только её cancel_scope.
         """
         if name is not None and room is not None:
             raise RuntimeError("Cannot pass name and room")
@@ -310,6 +378,8 @@ class CollabWebsocketServer(WebsocketServer):
                 _save_snapshot(target, live.ydoc)
             except Exception:  # noqa: BLE001 — снапшот best-effort
                 log.exception("collab: снапшот при удалении %s не записан", target)
+            if live._task_group is not None:
+                live._task_group.cancel_scope.cancel()
 
 
 class CollabServer:
@@ -325,9 +395,13 @@ class CollabServer:
         try:
             async with self.ws:
                 self._sweeper = asyncio.create_task(self._sweep_idle_rooms())
+                monitor = asyncio.create_task(self.ws.monitor_access())
                 try:
                     yield
                 finally:
+                    monitor.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await monitor
                     self._sweeper.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await self._sweeper
@@ -366,17 +440,11 @@ class CollabServer:
 # === ASGI-обвязка: auth + ACL на ws-хендшейке ===
 
 _WS_MOUNT = "/collab/ws"
+_ACCESS_INTERVAL = 1.0
 
 
 class CollabWSApp:
-    """ASGI-гейт: JWT-auth + ACL комнаты, затем ypy-websocket-сервер.
-
-    Решение принимается в ``ASGIServer.on_connect`` (True = «не принято»).
-    Обычный on_connect-отказ просто возвращается без accept/close — реальный
-    сервер закрывает соединение на транспортном уровне, но starlette TestClient
-    ждал бы вечно, поэтому после отклонённого хендшейка дополнительно
-    отправляется явный ``websocket.close``.
-    """
+    """Authenticate once, then let the shared monitor recheck live participants."""
 
     def __init__(self, ws_server: CollabWebsocketServer) -> None:
         self._ws_server = ws_server
@@ -387,83 +455,44 @@ class CollabWSApp:
                 scope, receive, send
             )
             return
-        room = _room_from_scope(scope)  # type: ignore[arg-type]
-        # Ключ комнаты в WebsocketServer = websocket.path = голое имя комнаты,
-        # чтобы ключи совпадали с именами снапшотов и REST-эндпоинтов.
-        inner_scope = {**scope, "path": room or ""}
-        accepted = False
-        reject_code = 0
-        reject_reason = ""
-
-        async def _send(message: dict) -> None:
-            nonlocal accepted
-            if message.get("type") == "websocket.accept":
-                accepted = True
-            await send(message)  # type: ignore[arg-type]
-
-        async def _on_connect(msg: dict, inner: dict) -> bool:
-            # True = отклонить (контракт ASGIServer.on_connect).
-            nonlocal reject_code, reject_reason
-            code, reason = self._handshake_reject(inner, room)
-            if code:
-                reject_code, reject_reason = code, reason
-                return True
-            return False
-
-        await ASGIServer(self._ws_server, on_connect=_on_connect)(
-            inner_scope,
-            receive,
-            _send,  # type: ignore[arg-type]
-        )
-        if not accepted:
-            # uvicorn превращает close-до-accept в HTTP 403 для ws-клиентов;
-            # код/reason доживают до настоящих ws-клиентов (y-websocket v3
-            # трактует 4400-4499 как терминальные — без reconnect-loop).
-            await send(  # type: ignore[func-returns-value]
-                {
-                    "type": "websocket.close",
-                    "code": reject_code or 4400,
-                    "reason": reject_reason or "collab: rejected",
-                }
-            )
-
-    def _handshake_reject(self, scope: dict, room: str | None) -> tuple[int, str]:
-        """Причина отказа (код, текст) или (0, '') если вход разрешён.
-
-        Коды 4400-4499: y-websocket v3 считает их терминальными.
-        """
-        if not room:
-            return (4400, "Некорректный адрес комнаты")
-        user = _ws_user(_token_from_scope(scope))
-        if user is None:
-            return (4401, "Требуется вход в аккаунт")
+        if (await receive())["type"] != "websocket.connect":
+            return
+        room = _room_from_scope(scope) or ""
         try:
             spec = parse_room(room)
         except ValueError:
-            log.warning("collab ws: отказ (имя комнаты) %r", room)
-            return (4400, "Некорректное имя комнаты")
-        if spec.scenario == "share":
-            # Ссылка = capability: имя комнаты угадать нельзя, список комнат
-            # не отдаётся; вход только с валидным активным id.
-            if share_room_row(spec.task_id) is None:
-                log.info("collab ws: отказ (share-комната закрыта/не найдена) %s", spec.task_id)
-                return (4404, "Комната не найдена или закрыта")
-        elif not _task_exists(spec.task_id):
-            log.warning("collab ws: отказ (нет задачи) %r", spec.task_id)
-            return (4404, "Задача не найдена")
-        if not room_allowed(user, spec):
-            log.info(
-                "collab ws: отказ (acl) room=%s user=%s role=%s",
-                room,
-                user.get("username"),
-                user.get("role"),
-            )
-            return (4403, "Нет доступа к этой комнате")
-        return (0, "")
+            await send({"type": "websocket.close", "code": 4400, "reason": "Некорректное имя комнаты"})
+            return
+        try:
+            claims = decode_token(_token_from_scope(scope) or "")
+        except jwt.InvalidTokenError:
+            await send({"type": "websocket.close", "code": 4401, "reason": "Требуется вход в аккаунт"})
+            return
 
-    def _handshake_allowed(self, scope: dict, room: str | None) -> bool:
-        """Разрешён ли вход (обёртка над _handshake_reject для совместимости)."""
-        return self._handshake_reject(scope, room)[0] == 0
+        failure = _check_connections([(claims, spec)])[0]
+        if failure is not None:
+            code, reason = failure
+            await send({"type": "websocket.close", "code": code, "reason": reason})
+            return
+        session = _CollabConnection(receive, send, room, claims, spec)
+        self._ws_server.connections.add(session)
+        try:
+            await send({"type": "websocket.accept"})
+            if session.denied is None:
+                await self._ws_server.serve(session)
+            if session.denied:
+                code, reason = session.denied
+                with contextlib.suppress(OSError):
+                    await send({"type": "websocket.close", "code": code, "reason": reason})
+        finally:
+            self._ws_server.connections.discard(session)
+            # A cancelled ASGI task can bypass YRoom.serve's normal client removal.
+            live = self._ws_server.rooms.get(room)
+            if live is not None and session in live.clients:
+                live.clients.remove(session)
+                if not live.clients:
+                    self._ws_server.delete_room(room=live)
+            session.finished.set()
 
 
 # === REST-эндпоинты ===
@@ -476,6 +505,7 @@ class CollabResetRequest(BaseModel):
 class ShareRoomCreateRequest(BaseModel):
     task_id: str
     title: str = ""
+    expires_at: datetime | None = None
 
 
 def create_collab_router() -> APIRouter:
@@ -489,9 +519,8 @@ def create_collab_router() -> APIRouter:
             spec = parse_room(room)
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
-        # ACL как у ws: studio-файлы скрывают решение от студентов.
-        if not room_allowed(user, spec):
-            raise HTTPException(status_code=403, detail="No access to this room")
+        with contextlib.closing(db.get_connection()) as conn:
+            _check_room(conn, user, spec)
         live = get_collab_server().ws.rooms.get(room)
         if live is not None:
             return {
@@ -509,18 +538,23 @@ def create_collab_router() -> APIRouter:
         "/collab/rooms/{room}/reset",
         dependencies=[Depends(require_role("mentor", "admin"))],
     )
-    async def room_reset(room: str, body: CollabResetRequest) -> dict:
+    async def room_reset(room: str, body: CollabResetRequest, user: CurrentUser) -> dict:
         """Сбросить комнату в ``content``: остановить живую, записать свежий YDoc."""
         try:
-            parse_room(room)
+            spec = parse_room(room)
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
+        with contextlib.closing(db.get_connection()) as conn:
+            _check_room(conn, user, spec, reset=True)
         if len(body.content.encode("utf-8")) > config.settings.collab_max_room_text_bytes:
             raise HTTPException(
                 status_code=413,
                 detail="Content exceeds the collab room size limit",
             )
         collab = get_collab_server()
+        for peer in collab.ws.connections:
+            if peer.path == room:
+                peer.disconnect(4409, "Черновик комнаты сброшен")
         if room in collab.ws.rooms:
             try:
                 collab.ws.delete_room(name=room)  # снапшот + снятие гидратации
@@ -538,20 +572,24 @@ def create_collab_router() -> APIRouter:
     async def share_room_create(body: ShareRoomCreateRequest, user: CurrentUser) -> dict:
         """Создать share-комнату для задачи и вернуть её ссылку-capability.
 
-        Id непрозрачен (secrets.token_urlsafe(12)), списка комнат нет —
-        подключиться можно только по ссылке ``/ide/room/<id>``.
+        Участники подключаются по ссылке ``/ide/room/<id>``.
         """
         task_id = body.task_id.strip()
-        if not _task_exists(task_id):
-            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        room_id = secrets.token_urlsafe(12)  # ~16 chars, unguessable
+        if body.expires_at and (body.expires_at.tzinfo is None or body.expires_at <= datetime.now(UTC)):
+            raise HTTPException(422, "Укажи будущую дату с часовым поясом")
+        room_id = secrets.token_urlsafe(12)
         conn = db.get_connection()
         try:
+            _require_task(conn, user, task_id)
             conn.execute(
                 "INSERT INTO collab_share_rooms (id, task_id, title, created_by, "
                 "active, created_at) VALUES (?, ?, ?, ?, 1, ?)",
                 (room_id, task_id, body.title.strip()[:120], user["sub"], _now_iso()),
             )
+            if body.expires_at:
+                conn.execute("INSERT INTO collab_expiry VALUES (?,?)",
+                             (room_id, body.expires_at.astimezone(UTC).isoformat()))
+            audit(conn, user["sub"], "Создание комнаты", "IDE", task_id)
             conn.commit()
         finally:
             conn.close()
@@ -561,9 +599,9 @@ def create_collab_router() -> APIRouter:
     @router.get("/collab/share/{room_id}")
     async def share_room_get(room_id: str, user: CurrentUser) -> dict:
         """Метаданные активной share-комнаты (проверка ссылки перед входом)."""
-        row = share_room_row(room_id)
-        if row is None:
-            raise HTTPException(status_code=404, detail="Share room not found or closed")
+        with contextlib.closing(db.get_connection()) as conn:
+            row = _check_room(conn, user, RoomSpec("share", room_id, "main"))
+            assert row is not None
         return {
             "room_id": row["id"],
             "task_id": row["task_id"],
@@ -574,31 +612,90 @@ def create_collab_router() -> APIRouter:
 
     @router.post("/collab/share/{room_id}/close")
     async def share_room_close(room_id: str, user: CurrentUser) -> dict:
-        """Закрыть комнату: создатель или admin. Новые ws-коннекты отклоняются."""
-        conn = db.get_connection()
-        try:
+        """Close the invitation and release existing participants, including idle clients."""
+        with contextlib.closing(db.get_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT id, created_by, active FROM collab_share_rooms WHERE id=? LIMIT 1",
-                (room_id,),
+                "SELECT task_id, created_by, active FROM collab_share_rooms WHERE id=?", (room_id,),
             ).fetchone()
-        finally:
-            conn.close()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Share room not found")
-        if user["role"] != "admin" and user["sub"] != row["created_by"]:
-            raise HTTPException(status_code=403, detail="Only the creator or an admin can close")
-        if row["active"]:
-            conn = db.get_connection()
-            try:
+            if row is None:
+                raise HTTPException(404, "Share room not found")
+            if user["role"] != "admin" and user["sub"] != row["created_by"]:
+                raise HTTPException(403, "Only the creator or an admin can close")
+            if row["active"]:
                 conn.execute(
                     "UPDATE collab_share_rooms SET active=0, closed_at=? WHERE id=?",
                     (_now_iso(), room_id),
                 )
-                conn.commit()
-            finally:
-                conn.close()
-        log.info("collab share: комната %s закрыта (by=%s)", room_id, user["sub"])
+                audit(conn, user["sub"], "Закрытие комнаты", "IDE", row["task_id"])
+        await get_collab_server().ws.close_invitation(room_id)
         return {"ok": True, "room_id": room_id, "active": False}
+
+    @router.get("/admin/rooms", dependencies=[Depends(require_role("admin", "mentor"))])
+    async def room_list(user: CurrentUser) -> list:
+        with contextlib.closing(db.get_connection()) as conn:
+            rows = conn.execute(
+                """SELECT r.*,s.username,e.expires_at FROM collab_share_rooms r
+                   LEFT JOIN students s ON s.id=r.created_by LEFT JOIN collab_expiry e ON e.room_id=r.id
+                   WHERE ?='admin' OR r.created_by=? ORDER BY r.created_at DESC""",
+                (user["role"], user["sub"]),
+            ).fetchall()
+            snapshots = conn.execute(
+                "SELECT id,room,saved_at FROM collab_history WHERE room LIKE 'share:%' ORDER BY id DESC"
+            ).fetchall()
+        rooms = get_collab_server().ws.rooms
+        return [dict(
+            row,
+            connections=sum(len(room.clients) for name, room in rooms.items()
+                            if name.startswith(f"share:{row['id']}:")),
+            history=[dict(item) for item in snapshots if item["room"].startswith(f"share:{row['id']}:")],
+        ) for row in rows]
+
+    @router.post("/admin/rooms/{room_id}/renew", dependencies=[Depends(require_role("admin", "mentor"))])
+    async def renew(room_id: str, user: CurrentUser, expires_at: datetime | None = None):
+        if expires_at and (expires_at.tzinfo is None or expires_at <= datetime.now(UTC)):
+            raise HTTPException(422, "Укажи будущий срок действия")
+        fresh = secrets.token_urlsafe(12)
+        with contextlib.closing(db.get_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            old = conn.execute("SELECT * FROM collab_share_rooms WHERE id=?", (room_id,)).fetchone()
+            if not old or (old["created_by"] != user["sub"] and user["role"] != "admin"):
+                raise HTTPException(404, "Комната не найдена")
+            _require_task(conn, user, old["task_id"])
+            if any(peer.path.startswith(f"share:{room_id}:") for peer in get_collab_server().ws.connections):
+                raise HTTPException(409, "Сначала дождись выхода участников комнаты")
+            conn.execute("UPDATE collab_share_rooms SET active=0,closed_at=? WHERE id=?", (_now_iso(),room_id))
+            conn.execute(
+                "INSERT INTO collab_share_rooms(id,task_id,title,created_by,created_at) VALUES (?,?,?,?,?)",
+                (fresh, old["task_id"], old["title"], old["created_by"], _now_iso()),
+            )
+            if expires_at:
+                conn.execute("INSERT INTO collab_expiry VALUES (?,?)", (fresh, expires_at.astimezone(UTC).isoformat()))
+            for table in ("collab_snapshots", "collab_history"):
+                prefix = f"share:{room_id}:"
+                conn.execute(
+                    f"UPDATE {table} SET room=? || substr(room,?) WHERE substr(room,1,?)=?",
+                    (f"share:{fresh}:", len(prefix) + 1, len(prefix), prefix),
+                )
+            audit(conn, user["sub"], "Перевыпуск ссылки", "IDE", old["task_id"])
+        return {"room_id": fresh}
+
+    @router.post("/admin/rooms/{room_id}/restore/{history_id}", dependencies=[Depends(require_role("admin", "mentor"))])
+    async def restore(room_id: str, history_id: int, user: CurrentUser):
+        with contextlib.closing(db.get_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            item = conn.execute("SELECT room,text FROM collab_history WHERE id=?", (history_id,)).fetchone()
+            share = conn.execute("SELECT * FROM collab_share_rooms WHERE id=?", (room_id,)).fetchone()
+            if not item or not share or not item["room"].startswith(f"share:{room_id}:"):
+                raise HTTPException(404, "Снимок не найден")
+            if share["created_by"] != user["sub"] and user["role"] != "admin":
+                raise HTTPException(403, "Требуются права владельца комнаты")
+            _require_task(conn, user, share["task_id"])
+            if any(peer.path == item["room"] for peer in get_collab_server().ws.connections):
+                raise HTTPException(409, "Дождись выхода участников комнаты")
+            _write_snapshot(conn, item["room"], _doc_from_text(item["text"]))
+            audit(conn, user["sub"], "Восстановление черновика", "IDE", share["task_id"])
+        return {"ok": True}
 
     return router
 

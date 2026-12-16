@@ -292,11 +292,11 @@ def test_list_offline_multiple_blocks(tmp_path, monkeypatch, capsys):
     assert "H" in captured.out
 
 
-# === Full 33-task scenario ===
+# === Full multi-project catalog ===
 
 
-def test_list_local_repo_root(capsys):
-    """list --local at repo root should show all 33 tasks (no .ego/ needed)."""
+def test_list_local_repo_root(capsys, task_files):
+    """list --local at repo root should show all standalone tasks (no .ego/ needed)."""
     # main() uses cwd, so we need to chdir to repo root
     import os
     repo_root = Path(__file__).parent.parent
@@ -306,7 +306,6 @@ def test_list_local_repo_root(capsys):
         rc = main(["list", "--local"])
         assert rc == 0
         captured = capsys.readouterr()
-        # 33 tasks found
-        assert "33" in captured.out
+        assert f"{len(task_files)} tasks found in docs/tasks/" in captured.out
     finally:
         os.chdir(old_cwd)

@@ -35,6 +35,8 @@ def create_token(
     role: str,
     expires_in_seconds: int | None = None,
     auth_method: str | None = None,
+    session_id: str | None = None,
+    session_version: int = 0,
 ) -> str:
     """Create a JWT token for a user.
 
@@ -52,6 +54,10 @@ def create_token(
     }
     if auth_method is not None:
         payload["auth_method"] = auth_method
+    if session_id is not None:
+        payload["sid"] = session_id
+    if session_version:
+        payload["session_version"] = session_version
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 

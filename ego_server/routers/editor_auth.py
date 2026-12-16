@@ -13,11 +13,10 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, field_validator
 
 from ego_server import config, forgejo
-from ego_server.auth import create_token
+from ego_server.accounts import authenticated_user, issue_session
 from ego_server.deps import CurrentUser, DbDep
 from ego_server.models import TokenResponse
 from ego_server.routers.forgejo_auth import _VSCODE_CALLBACK
-from ego_server.service_settings import load_settings
 
 router = APIRouter(prefix="/editor")
 _STATE_PATTERN = r"^[A-Za-z0-9_-]{43}$"
@@ -147,6 +146,8 @@ async def complete(body: CompleteRequest, request: Request, user: CurrentUser, d
         raise _problem(400, "Login browser does not match; start again")
 
     ticket = secrets.token_urlsafe(32)
+    db.execute("BEGIN IMMEDIATE")
+    authenticated_user(db, user)
     changed = db.execute(
         "UPDATE editor_login_flows SET phase='ready', user_id=?, browser_hash=NULL, ticket_hash=? "
         "WHERE state_hash=? AND phase='browser' AND expires_at>?",
@@ -185,7 +186,6 @@ async def exchange(body: ExchangeRequest, db: DbDep):
         "RETURNING user_id",
         (row["state_hash"], int(time.time())),
     ).fetchone()
-    db.commit()
     if consumed is None:
         raise _problem(400, "Login already consumed or expired")
     user = db.execute(
@@ -194,12 +194,8 @@ async def exchange(body: ExchangeRequest, db: DbDep):
     ).fetchone()
     if user is None:
         raise _problem(401, "Account no longer exists")
-    token = create_token(
-        user_id=user["id"],
-        username=user["username"],
-        role=user["role"],
-        expires_in_seconds=load_settings(db).session_minutes * 60,
-    )
+    token = issue_session(db, user["id"], "editor")
+    db.commit()
     return JSONResponse(
         TokenResponse(
             access_token=token,

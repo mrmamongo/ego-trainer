@@ -67,5 +67,6 @@ catalog explicitly after updating it.
 ## Documentation
 
 - [Private pilot deployment](docs/DEPLOYMENT.md)
+- [Панель администратора Cogito](docs/ADMIN_CONTROL.md)
 - [Architecture decisions](docs/adr/)
 - [Task format](docs/TESTS_DESIGN.md)

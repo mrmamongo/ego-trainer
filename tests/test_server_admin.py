@@ -101,6 +101,7 @@ def test_list_students_forbidden_for_student(client: TestClient) -> None:
 def test_list_students_mentor_and_admin(client: TestClient) -> None:
     token, sid = _make_student(client, "student1")
     from ego_server.db import get_connection
+    from tests.conftest import assign_test_mentor
 
     conn = get_connection()
     try:
@@ -115,7 +116,9 @@ def test_list_students_mentor_and_admin(client: TestClient) -> None:
     finally:
         conn.close()
 
-    m_token, _ = _create_user(client, "mentor1", "pw", "mentor")
+    m_token, mentor_id = _create_user(client, "mentor1", "pw", "mentor")
+    assert client.get("/admin/students", headers=_auth_headers(m_token)).json() == []
+    assign_test_mentor(mentor_id, sid)
     r = client.get("/admin/students", headers=_auth_headers(m_token))
     assert r.status_code == 200
     data = r.json()
@@ -157,7 +160,7 @@ def test_create_user_duplicate_409(client: TestClient) -> None:
     assert r.status_code == 409
 
 
-def test_only_mentor_can_appoint_mentor(client: TestClient) -> None:
+def test_only_admin_can_appoint_mentor(client: TestClient) -> None:
     a_token, _ = _create_user(client, "admin1", "pw", "admin")
     m_token, _ = _create_user(client, "mentor1", "pw", "mentor")
     s_token, sid = _make_student(client, "student1")
@@ -166,12 +169,12 @@ def test_only_mentor_can_appoint_mentor(client: TestClient) -> None:
         json={"role": "mentor"},
         headers=_auth_headers(a_token),
     )
-    assert r.status_code == 403
+    assert r.status_code == 200
+    assert r.json()["role"] == "mentor"
     r = client.put(
         f"/admin/users/{sid}/role", json={"role": "mentor"}, headers=_auth_headers(m_token)
     )
-    assert r.status_code == 200
-    assert r.json()["role"] == "mentor"
+    assert r.status_code == 403
 
     assert (
         client.put(
@@ -218,60 +221,39 @@ def test_reset_password_admin_only(client: TestClient) -> None:
     )
 
 
-def test_mentor_promotion_rejects_other_privileges_and_stale_roles(client: TestClient):
-    mentor, mentor_id = _create_user(client, "mentor", "pw", "mentor")
+def test_admin_manages_all_roles_and_revokes_prior_sessions(client: TestClient):
+    from ego_server.db import get_connection
+
+    mentor, _ = _create_user(client, "mentor", "pw", "mentor")
     admin, admin_id = _create_user(client, "admin", "pw", "admin")
     student, student_id = _make_student(client, "learner")
     endpoint = f"/admin/users/{student_id}/role"
-    assert (
-        client.put(endpoint, json={"role": "mentor"}, headers=_auth_headers(student)).status_code
-        == 403
+    for token in (student, mentor):
+        assert client.get("/admin/users", headers=_auth_headers(token)).status_code == 403
+        for role in ("mentor", "admin"):
+            assert client.put(endpoint, json={"role": role}, headers=_auth_headers(token)).status_code == 403
+    create = client.post(
+        "/admin/users", json={"username": "second", "password": "p", "role": "mentor"},
+        headers=_auth_headers(admin),
     )
-    assert (
-        client.put(endpoint, json={"role": "admin"}, headers=_auth_headers(mentor)).status_code
-        == 403
-    )
-    assert (
-        client.put(
-            f"/admin/users/{admin_id}/role", json={"role": "mentor"}, headers=_auth_headers(mentor)
-        ).status_code
-        == 409
-    )
-    assert (
-        client.post(
-            "/admin/users",
-            json={"username": "bypass", "password": "p", "role": "mentor"},
-            headers=_auth_headers(admin),
-        ).status_code
-        == 403
-    )
-    from ego_server.db import get_connection
-
+    assert create.status_code == 201
+    for _ in range(2):
+        promoted = client.put(endpoint, json={"role": "mentor"}, headers=_auth_headers(admin))
+        assert promoted.status_code == 200
+    assert client.get("/auth/me", headers=_auth_headers(student)).status_code == 401
+    users = client.get("/admin/users", headers=_auth_headers(admin)).json()
+    assert {row["username"]: row["role"] for row in users} == {
+        "learner": "mentor", "admin": "admin", "mentor": "mentor", "second": "mentor",
+    }
     conn = get_connection()
     try:
-        conn.execute("UPDATE students SET role='student' WHERE id=?", (mentor_id,))
-        conn.commit()
-        assert (
-            client.put(endpoint, json={"role": "mentor"}, headers=_auth_headers(mentor)).status_code
-            == 403
-        )
-        conn.execute("UPDATE students SET role='mentor' WHERE id=?", (mentor_id,))
-        conn.commit()
-        assert (
-            client.put(endpoint, json={"role": "mentor"}, headers=_auth_headers(mentor)).status_code
-            == 200
-        )
-        grant = conn.execute("SELECT actor_id,user_id FROM mentor_grants").fetchone()
-        assert tuple(grant) == (mentor_id, student_id)
-        assert (
-            client.put(endpoint, json={"role": "mentor"}, headers=_auth_headers(mentor)).status_code
-            == 409
-        )
+        grants = conn.execute("SELECT actor_id,user_id FROM mentor_grants").fetchall()
+        assert [tuple(row) for row in grants] == [(admin_id, student_id)]
     finally:
         conn.close()
 
 
-def test_delete_user_admin_only(client: TestClient) -> None:
+def test_legacy_delete_archives_account_without_erasing_history(client: TestClient) -> None:
     a_token, _ = _create_user(client, "admin1", "pw", "admin")
     m_token, _ = _create_user(client, "mentor1", "pw", "mentor")
     s_token, sid = _make_student(client, "student1", "pw")
@@ -305,11 +287,94 @@ def test_delete_user_admin_only(client: TestClient) -> None:
 
     conn = get_connection()
     try:
-        assert conn.execute("SELECT 1 FROM students WHERE id = ?", (sid,)).fetchone() is None
-        assert (
-            conn.execute("SELECT 1 FROM progress WHERE student_id = ?", (sid,)).fetchone() is None
-        )
-        assert conn.execute("SELECT 1 FROM runs WHERE student_id = ?", (sid,)).fetchone() is None
+        assert conn.execute("SELECT status FROM account_state WHERE user_id = ?", (sid,)).fetchone()[0] == "archived"
+        assert conn.execute("SELECT 1 FROM progress WHERE student_id = ?", (sid,)).fetchone()
+        assert conn.execute("SELECT 1 FROM runs WHERE student_id = ?", (sid,)).fetchone()
+    finally:
+        conn.close()
+
+
+def test_last_active_admin_is_preserved(client):
+    admin, admin_id = _create_user(client, "admin", "pw", "admin")
+    _, backup_id = _create_user(client, "backup", "pw", "admin")
+    headers = _auth_headers(admin)
+    url = f"/admin/users/{admin_id}"
+    disabled = {"status": "blocked", "reason": "Проверка резервного доступа"}
+    assert client.put(f"/admin/users/{backup_id}/status", headers=headers, json=disabled).status_code == 200
+    assert client.put(url + "/status", headers=headers, json=disabled).status_code == 409
+    assert client.put(url + "/role", headers=headers, json={"role": "student"}).status_code == 409
+    assert client.delete(url, headers=headers).status_code == 409
+    assert client.get("/auth/me", headers=headers).json()["role"] == "admin"
+
+
+def test_user_sessions_revoke_individually_and_legacy_tokens_expire(client):
+    from ego_server.auth import create_token, decode_token
+
+    admin, _ = _create_user(client, "admin", "pw", "admin")
+    first, student_id = _make_student(client, "learner")
+    second = client.post("/auth/login", json={"username": "learner", "password": "pw"}).json()["access_token"]
+    legacy = create_token(user_id=student_id, username="learner", role="student")
+    headers = _auth_headers(admin)
+    url = f"/admin/users/{student_id}"
+    profile = client.get(url + "/account", headers=headers).json()
+    assert len(profile["sessions"]) == 2 and profile["last_login_at"]
+    assert "password_hash" not in profile and "access_token" not in profile
+    assert client.get(url + "/account", headers=_auth_headers(first)).status_code == 403
+    session_id = decode_token(first)["sid"]
+    why = {"reason": "Смена рабочего места"}
+    assert client.post(f"{url}/sessions/{session_id}/revoke", headers=headers, json=why).status_code == 200
+    assert client.get("/auth/me", headers=_auth_headers(first)).status_code == 401
+    assert client.get("/auth/me", headers=_auth_headers(second)).status_code == 200
+    assert client.get("/auth/me", headers=_auth_headers(legacy)).status_code == 200
+    assert client.post(url + "/sessions/revoke", headers=headers, json=why).status_code == 200
+    assert client.get("/auth/me", headers=_auth_headers(second)).status_code == 401
+    assert client.get("/auth/me", headers=_auth_headers(legacy)).status_code == 401
+    assert client.put(url + "/username", headers=headers, json={"username": "new-login"}).status_code == 200
+    fresh = client.post("/auth/login", json={"username": "new-login", "password": "pw"}).json()
+    assert fresh["user_id"] == student_id
+    assert client.get("/auth/me", headers=_auth_headers(fresh["access_token"])).status_code == 200
+
+
+def test_block_and_retry_gateway_revocation_after_restoring_account(client, monkeypatch):
+    from ego_server import config, vibe_gateway
+    from ego_server.db import get_connection
+
+    admin, _ = _create_user(client, "admin", "pw", "admin")
+    old, student_id = _make_student(client, "learner")
+    headers = _auth_headers(admin)
+    url = f"/admin/users/{student_id}"
+    pilot = config.VibeSettings(
+        instance="test", admin_url="http://gateway.test", admin_username="admin",
+        admin_password="test-secret", student_limits={student_id: 100},
+    )
+    monkeypatch.setattr(config.settings, "vibe", pilot)
+    calls = []
+
+    def revoke(pilot, user_id):
+        calls.append(user_id)
+        if len(calls) == 1:
+            raise vibe_gateway.GatewayError("upstream test failure")
+
+    monkeypatch.setattr(vibe_gateway, "revoke_student_key", revoke)
+    assert client.put(url + "/status", headers=headers, json={"status": "blocked", "reason": " "}).status_code == 422
+    body = {"status": "blocked", "reason": "Приостановка участия"}
+    assert client.put(url + "/status", headers=headers, json=body).status_code == 200
+    assert client.get(url + "/account", headers=headers).json()["key_status"] == "failed"
+    assert client.get("/auth/me", headers=_auth_headers(old)).status_code == 401
+    login = {"username": "learner", "password": "pw"}
+    assert client.post("/auth/login", json=login).status_code == 401
+    body = {"status": "active", "reason": "Возвращение на курс"}
+    assert client.put(url + "/status", headers=headers, json=body).status_code == 200
+    assert client.get("/auth/me", headers=_auth_headers(old)).status_code == 401
+    fresh = client.post("/auth/login", json=login).json()["access_token"]
+    assert client.post("/vibe/key", headers=_auth_headers(fresh)).status_code == 403
+    retry = client.post(url + "/key/revoke", json={"reason": "Повтор"}, headers=headers)
+    assert retry.json()["key_status"] == "revoked" and calls == [student_id, student_id]
+    assert client.post("/vibe/key", headers=_auth_headers(fresh)).status_code == 403
+    conn = get_connection()
+    try:
+        rows = conn.execute("SELECT details FROM admin_events WHERE entity_id=?", (student_id,))
+        assert any("Приостановка участия" in row[0] for row in rows)
     finally:
         conn.close()
 
@@ -403,7 +468,7 @@ def test_overview_mentor_and_admin_success(client: TestClient) -> None:
         "projects": 1,
         "folders": 1,
         "tasks": 1,
-        "students": 2,
+        "students": 0,  # This mentor has no groups.
     }
     assert data["latest_sync"] is not None
     assert data["latest_sync"]["status"] == "success"
@@ -413,6 +478,7 @@ def test_overview_mentor_and_admin_success(client: TestClient) -> None:
     r = client.get("/admin/overview", headers=_auth_headers(a_token))
     assert r.status_code == 200
     assert r.json()["counts"]["tasks"] == 1
+    assert r.json()["counts"]["students"] == 2
 
 
 def test_overview_latest_sync_is_newest_row(client: TestClient) -> None:

@@ -330,7 +330,11 @@ def test_get_progress_mentor_can_view(client):
         headers=_auth_headers(token),
     )
     # Mentor views.
-    m_token, _ = _register_and_login(client, role="mentor", username="mentor1")
+    from tests.conftest import assign_test_mentor
+
+    m_token, mentor_id = _register_and_login(client, role="mentor", username="mentor1")
+    assert client.get(f"/progress/{student_id}", headers=_auth_headers(m_token)).status_code == 403
+    assign_test_mentor(mentor_id, student_id)
     r = client.get(f"/progress/{student_id}", headers=_auth_headers(m_token))
     assert r.status_code == 200
     data = r.json()
@@ -342,7 +346,10 @@ def test_get_progress_mentor_can_view(client):
 def test_get_progress_empty(client):
     """Mentor views student with no progress → empty list."""
     token, student_id = _register_and_login(client, role="student")
-    m_token, _ = _register_and_login(client, role="mentor", username="mentor2")
+    from tests.conftest import assign_test_mentor
+
+    m_token, mentor_id = _register_and_login(client, role="mentor", username="mentor2")
+    assign_test_mentor(mentor_id, student_id)
     r = client.get(f"/progress/{student_id}", headers=_auth_headers(m_token))
     assert r.status_code == 200
     assert r.json() == []

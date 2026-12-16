@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from ego_server.catalog_visibility import ACTIVE_TASK_FILTER
 from ego_server.db_helpers import get_task_meta
 from ego_server.deps import CurrentUser, DbDep, require_role
+from ego_server.learning import require_task_access, task_filter
 from ego_server.models import Hint, HintsResponse, TaskFull, TaskMeta
 
 
@@ -46,10 +47,14 @@ async def list_tasks(
     block: Annotated[str | None, Query(description="Filter by block letter")] = None,
 ) -> list[TaskMeta]:
     """List all tasks (metadata only, no content). Optional ?block=F filter."""
-    where = ACTIVE_TASK_FILTER + (" AND tasks.block = ?" if block else "")
+    access, params = task_filter(db, user)
+    where = f"{ACTIVE_TASK_FILTER} AND {access}"
+    if block:
+        where += " AND tasks.block = ?"
+        params.append(block)
     rows = db.execute(
         f"{_TASK_META_SQL} WHERE {where} ORDER BY tasks.block, tasks.task_id",
-        (block,) if block else (),
+        params,
     ).fetchall()
     return [_row_to_meta(r) for r in rows]
 
@@ -69,6 +74,7 @@ async def get_task(
         include_solution=true — return solution_py. Only mentors/admins;
         silently ignored for students (they get empty solution_py).
     """
+    require_task_access(db, user, task_id)
     meta = get_task_meta(db, task_id)
     if meta is None:
         raise HTTPException(
@@ -163,6 +169,7 @@ async def get_task_hints(
 
     Pass ?level=N to get only hints up to level N.
     """
+    require_task_access(db, user, task_id)
     meta = get_task_meta(db, task_id)
     if meta is None:
         raise HTTPException(

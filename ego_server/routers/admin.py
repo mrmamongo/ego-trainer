@@ -15,13 +15,14 @@ import re
 import sqlite3
 import tempfile
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from ego.content_repo import DiscoveredTask, discover_repo
-from ego_server import config
+from ego_server import accounts, config
+from ego_server.admin_audit import audit
+from ego_server.learning import supervised_ids
 from ego_server.analytics import analytics_snapshot
 from ego_server.catalog_visibility import ACTIVE_TASK_FILTER
 from ego_server.auth import generate_user_id, hash_password
@@ -65,34 +66,9 @@ router = APIRouter()
     response_model=list[StudentSummaryDTO],
     dependencies=[Depends(require_role("mentor", "admin"))],
 )
-async def list_students(db: DbDep) -> list[StudentSummaryDTO]:
-    """List all students with their progress summary."""
-    rows = db.execute(
-        """SELECT s.id, s.username, s.role,
-                  COUNT(p.task_id) AS tasks_total,
-                  SUM(CASE WHEN p.status = 'passed' THEN 1 ELSE 0 END) AS tasks_passed,
-                  SUM(CASE WHEN p.status = 'partial' THEN 1 ELSE 0 END) AS tasks_partial,
-                  SUM(CASE WHEN p.status IN ('failed', 'error', 'timeout') THEN 1 ELSE 0 END) AS tasks_failed,
-                  MAX(p.last_run_at) AS last_activity
-           FROM students s
-           LEFT JOIN progress p ON p.student_id = s.id
-           WHERE s.role = 'student'
-           GROUP BY s.id, s.username, s.role
-           ORDER BY s.username"""
-    ).fetchall()
-    return [
-        StudentSummaryDTO(
-            student_id=r["id"],
-            username=r["username"],
-            role=r["role"],
-            tasks_total=r["tasks_total"],
-            tasks_passed=r["tasks_passed"] or 0,
-            tasks_partial=r["tasks_partial"] or 0,
-            tasks_failed=r["tasks_failed"] or 0,
-            last_activity=r["last_activity"],
-        )
-        for r in rows
-    ]
+def list_students(db: DbDep, user: CurrentUser) -> list[dict]:
+    """Mentors see only learners in groups assigned to them."""
+    return accounts.user_summaries(db, user, students_only=True)
 
 
 @router.post(
@@ -100,76 +76,91 @@ async def list_students(db: DbDep) -> list[StudentSummaryDTO]:
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_role("admin"))],
 )
-async def create_user(body: CreateUserRequest, db: DbDep) -> dict:
-    """Create a new user (student/mentor/admin)."""
-    if body.role == "mentor":
-        raise HTTPException(status_code=403, detail="Only a mentor can appoint a mentor")
+def create_user(body: CreateUserRequest, db: DbDep, user: CurrentUser) -> dict:
     if not config.settings.local_auth_enabled:
-        raise HTTPException(status_code=403, detail="Users must sign in through Forgejo")
-    existing = db.execute("SELECT id FROM students WHERE username = ?", (body.username,)).fetchone()
-    if existing:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Username already taken",
-        )
+        raise HTTPException(403, "Вход доступен через Forgejo")
+    username = body.username.strip()
+    if not username or len(username) > 255 or not body.password:
+        raise HTTPException(422, "Проверь логин и пароль")
+    pwd_hash = hash_password(body.password)
     user_id = generate_user_id()
-    pwd_hash = hash_password(body.password)
-
-    db.execute(
-        "INSERT INTO students (id, username, role, password_hash, created_at) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (user_id, body.username, body.role, pwd_hash, datetime.now(UTC).isoformat()),
-    )
-    db.commit()
-    return {"id": user_id, "username": body.username, "role": body.role}
-
-
-@router.put(
-    "/users/{user_id}/role",
-)
-async def update_user_role(
-    user_id: str, body: UpdateRoleRequest, db: DbDep, user: CurrentUser
-) -> dict:
-    """Mentors appoint students as mentors; admins manage other role changes."""
-    if body.role == "mentor":
-        if user["role"] != "mentor":
-            raise HTTPException(status_code=403, detail="Only a mentor can appoint a mentor")
-    elif user["role"] != "admin":
-        raise HTTPException(status_code=403, detail="Requires role: admin")
-    row = db.execute("SELECT id,role FROM students WHERE id = ?", (user_id,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    if body.role == "mentor":
-        changed = db.execute(
-            "UPDATE students SET role='mentor' WHERE id=? AND role='student'", (user_id,)
-        ).rowcount
-        if changed != 1:
-            db.rollback()
-            raise HTTPException(status_code=409, detail="Only a student can be appointed as mentor")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if accounts.authenticated_user(db, user)["role"] != "admin":
+            raise HTTPException(403, "Требуется роль администратора")
+        if db.execute("SELECT id FROM students WHERE username=?", (username,)).fetchone():
+            raise HTTPException(409, "Логин уже занят")
         db.execute(
-            "INSERT INTO mentor_grants (actor_id,user_id,created_at) VALUES (?,?,?)",
-            (user["sub"], user_id, datetime.now(UTC).isoformat()),
+            "INSERT INTO students (id, username, role, password_hash, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (user_id, username, body.role, pwd_hash, accounts.now()),
         )
-    else:
-        db.execute("UPDATE students SET role = ? WHERE id = ?", (body.role, user_id))
-    db.commit()
-    return {"id": user_id, "role": body.role}
+        audit(db, user["sub"], "Создание", "Пользователь", user_id,
+              {"username": username, "role": body.role})
+    return {"id": user_id, "username": username, "role": body.role}
 
 
-@router.put(
-    "/users/{user_id}/password",
-    dependencies=[Depends(require_role("admin"))],
-)
-async def reset_user_password(user_id: str, body: ResetPasswordRequest, db: DbDep) -> dict:
-    """Reset a user's password."""
+@router.put("/users/{user_id}/role", dependencies=[Depends(require_role("admin"))])
+def update_user_role(
+    user_id: str, body: UpdateRoleRequest, db: DbDep, user: CurrentUser,
+) -> dict:
+    with db:
+        row = accounts.lock_account(db, user, user_id)
+        if row["role"] == body.role:
+            return {"id": user_id, "role": body.role}
+        accounts.keep_active_admin(db, row)
+        if body.role == "mentor":
+            db.execute(
+                "INSERT INTO mentor_grants (actor_id,user_id,created_at) VALUES (?,?,?)",
+                (user["sub"], user_id, accounts.now()),
+            )
+        db.execute("UPDATE students SET role=? WHERE id=?", (body.role, user_id))
+        removed = {}
+        if row["role"] == "mentor":
+            removed["mentor_groups"] = [item[0] for item in db.execute(
+                "SELECT id FROM study_groups WHERE mentor_id=?", (user_id,),
+            )]
+            db.execute(
+                "UPDATE study_groups SET mentor_id=NULL,revision=revision+1 WHERE mentor_id=?",
+                (user_id,),
+            )
+        if row["role"] == "student":
+            removed["groups"] = [item[0] for item in db.execute(
+                "SELECT group_id FROM study_members WHERE student_id=?", (user_id,),
+            )]
+            removed["grants"] = [item[0] for item in db.execute(
+                "SELECT id FROM course_grants WHERE student_id=? AND revoked=0", (user_id,),
+            )]
+            db.execute(
+                "UPDATE study_groups SET revision=revision+1 WHERE id IN "
+                "(SELECT group_id FROM study_members WHERE student_id=?)", (user_id,),
+            )
+            db.execute("DELETE FROM study_members WHERE student_id=?", (user_id,))
+            db.execute(
+                "UPDATE course_grants SET revoked=1,revision=revision+1 WHERE student_id=? AND revoked=0",
+                (user_id,),
+            )
+        accounts.revoke_sessions(db, user_id, user["sub"])
+        accounts.cancel_approvals(db, user_id)
+        accounts.suspend_key(db, user_id)
+        audit(db, user["sub"], "Смена роли", "Пользователь", user_id,
+              {"before": row["role"], "after": body.role, "removed": removed})
+    key_status = accounts.finish_revocation(db, user_id, user["sub"])
+    return {"id": user_id, "role": body.role, "key_status": key_status}
+
+
+@router.put("/users/{user_id}/password", dependencies=[Depends(require_role("admin"))])
+def reset_user_password(
+    user_id: str, body: ResetPasswordRequest, db: DbDep, user: CurrentUser,
+) -> dict:
     if not config.settings.local_auth_enabled:
-        raise HTTPException(status_code=403, detail="Passwords are managed by Forgejo")
-    row = db.execute("SELECT id FROM students WHERE id = ?", (user_id,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        raise HTTPException(403, "Пароль управляется в Forgejo")
     pwd_hash = hash_password(body.password)
-    db.execute("UPDATE students SET password_hash = ? WHERE id = ?", (pwd_hash, user_id))
-    db.commit()
+    with db:
+        accounts.lock_account(db, user, user_id)
+        db.execute("UPDATE students SET password_hash=? WHERE id=?", (pwd_hash, user_id))
+        accounts.revoke_sessions(db, user_id, user["sub"])
+        audit(db, user["sub"], "Сброс пароля", "Пользователь", user_id)
     return {"id": user_id, "password_reset": True}
 
 
@@ -178,15 +169,9 @@ async def reset_user_password(user_id: str, body: ResetPasswordRequest, db: DbDe
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_role("admin"))],
 )
-async def delete_user(user_id: str, db: DbDep) -> None:
-    """Delete a user and their progress."""
-    row = db.execute("SELECT id FROM students WHERE id = ?", (user_id,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    db.execute("DELETE FROM progress WHERE student_id = ?", (user_id,))
-    db.execute("DELETE FROM runs WHERE student_id = ?", (user_id,))
-    db.execute("DELETE FROM students WHERE id = ?", (user_id,))
-    db.commit()
+def delete_user(user_id: str, db: DbDep, user: CurrentUser) -> None:
+    """Legacy removal requests archive the account and preserve learning history."""
+    accounts.set_status(db, user, user_id, "archived", "Архивирование через прежний API")
 
 
 @router.post(
@@ -194,7 +179,7 @@ async def delete_user(user_id: str, db: DbDep) -> None:
     response_model=SyncResultDTO,
     dependencies=[Depends(require_role("admin"))],
 )
-async def sync_tasks(req: SyncTasksRequest, db: DbDep) -> SyncResultDTO:
+async def sync_tasks(req: SyncTasksRequest, db: DbDep, user: CurrentUser) -> SyncResultDTO:
     """Sync content-repo at ``req.path`` into DB (PR 1: local path only).
 
     Triggers a full walk + upsert cycle. Returns counts (added/updated/
@@ -210,8 +195,24 @@ async def sync_tasks(req: SyncTasksRequest, db: DbDep) -> SyncResultDTO:
             detail=f"path not found or not a directory: {repo_path}",
         )
 
-    result = sync_from_path(db, repo_path, source=req.source, repo_url=str(repo_path))
-    db.commit()
+    from ego_server.routers.operations import catalog_digest, stale_count, sync_plan
+    from ego_server.service_settings import load_settings
+
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if req.expected_plan:
+            if load_settings(db).content_path != req.path:
+                raise HTTPException(409, "Источник изменился. Обнови настройки.")
+            initial = catalog_digest(db, req.path)
+            stale_before = stale_count(db)
+        result = sync_from_path(db, repo_path, source=req.source, repo_url=str(repo_path))
+        if req.expected_plan:
+            plan = sync_plan(db, req.path, initial, stale_count(db) - stale_before)
+            if result.errors or plan != req.expected_plan:
+                raise HTTPException(409, "Материалы изменились. Проверь изменения ещё раз.")
+        audit(db, user["sub"], "Синхронизация", "Каталог", str(result.log_id), {
+            "added": result.added, "updated": result.updated, "errors": result.errors,
+        })
 
     return _to_dto(result, repo_url=str(repo_path))
 
@@ -255,11 +256,11 @@ async def get_sync_status(db: DbDep) -> SyncLogRow | None:
     "/analytics",
     dependencies=[Depends(require_role("mentor", "admin"))],
 )
-async def get_analytics(db: DbDep, days: int = 30) -> dict:
+async def get_analytics(db: DbDep, user: CurrentUser, days: int = 30) -> dict:
     """Daily privacy-preserving traffic counters plus existing learning activity."""
     if days < 1 or days > 365:
         raise HTTPException(status_code=422, detail="days must be between 1 and 365")
-    return analytics_snapshot(db, days)
+    return analytics_snapshot(db, days, supervised_ids(db, user))
 
 
 @router.get(
@@ -267,7 +268,7 @@ async def get_analytics(db: DbDep, days: int = 30) -> dict:
     response_model=OverviewDTO,
     dependencies=[Depends(require_role("mentor", "admin"))],
 )
-async def get_overview(db: DbDep) -> OverviewDTO:
+async def get_overview(db: DbDep, user: CurrentUser) -> OverviewDTO:
     """Aggregate snapshot: server status, catalog/student counts, latest sync.
 
     Returns a stable JSON shape for the admin/mentor dashboard. ``server`` is
@@ -285,6 +286,9 @@ async def get_overview(db: DbDep) -> OverviewDTO:
         "n"
     ]
 
+    permitted = supervised_ids(db, user)
+    if permitted is not None:
+        students = len(permitted)
     sync_row = db.execute(
         """SELECT id, started_at, finished_at, source, repo_url, git_sha,
                   status, added, updated, skipped, errors, error_details
@@ -338,7 +342,8 @@ async def get_catalog(db: DbDep, q: str | None = None) -> CatalogDTO:
     ).fetchall()
     tasks_rows = db.execute(
         "SELECT id, task_id, title, block, slug, level, version, breaking, "
-        f"md_path, folder_id, project_id FROM tasks WHERE {ACTIVE_TASK_FILTER} ORDER BY task_id, id"
+        f"md_path, folder_id, project_id, challenge_stage FROM tasks WHERE {ACTIVE_TASK_FILTER} "
+        "ORDER BY challenge_stage, task_id, id"
     ).fetchall()
 
     # Folders are keyed by the composite (project_id, folder_id) — the
@@ -500,13 +505,16 @@ async def get_task_studio(task_id: str, db: DbDep) -> TaskStudioDTO:
     browse. ``version_policy`` is ``None`` for legacy/missing-project
     tasks.
 
+    Challenge stages use a read-only multi-file view of their folder's
+    starter, final reference and optional per-stage reference.
     A missing optional ``.tests.py`` sidecar yields an empty string. A
     missing required ``.md`` returns 404; a missing required
     ``.solution.py`` returns 409 (task exists in DB but its solution
     sidecar is inconsistent).
     """
     row = db.execute(
-        "SELECT id, task_id, version, md_path, project_id FROM tasks WHERE id = ?",
+        "SELECT id, task_id, version, md_path, project_id, folder_id, challenge_stage "
+        "FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -530,6 +538,10 @@ async def get_task_studio(task_id: str, db: DbDep) -> TaskStudioDTO:
     # --- markdown containment (resolved before policy so discovery can
     #     match the exact canonical md path against the content repo) ---
     md = contained_path(root, md_path_str)
+    if row["challenge_stage"] is not None:
+        from ego_server.challenge_studio import read_stage
+
+        return read_stage(db, row, md, base)
 
     # --- version_policy: writable only when DB + canonical discovery agree
     #     on an existing 'declare' project for this exact task ---
@@ -869,7 +881,7 @@ def _validate_studio_candidate(
       cases).
     """
     row = db.execute(
-        "SELECT id, task_id, version, md_path, project_id FROM tasks WHERE id = ?",
+        "SELECT id, task_id, version, md_path, project_id, challenge_stage FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -877,6 +889,9 @@ def _validate_studio_candidate(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Task not found",
         )
+
+    if row["challenge_stage"] is not None:
+        raise HTTPException(409, "Этапы проекта доступны только для просмотра")
 
     # --- root + writability (409 on read-only / unconfigured) ---
     root_status = resolve_root(safe_config())
@@ -1290,7 +1305,9 @@ def _rollback_quiet(db: sqlite3.Connection) -> None:
     response_model=StudioSaveResponse,
     dependencies=[Depends(require_role("admin"))],
 )
-async def save_task_studio(task_id: str, body: StudioSaveRequest, db: DbDep) -> StudioSaveResponse:
+async def save_task_studio(
+    task_id: str, body: StudioSaveRequest, db: DbDep, user: CurrentUser,
+) -> StudioSaveResponse:
     """Save a Task Studio candidate to canonical files + re-sync the DB.
 
     Admin-only (mentor/student forbidden). Reuses the same typed candidate
@@ -1451,6 +1468,8 @@ async def save_task_studio(task_id: str, body: StudioSaveRequest, db: DbDep) -> 
             new_content_etag = _compute_content_etag(n_md, n_sol, n_tests)
 
             # --- commit DB only after all checks pass ---
+            audit(db, user["sub"], "Сохранение задачи", "Задача", task_id,
+                  {"version": cand.candidate_version, "previous": cand.row["version"]})
             db.execute("COMMIT")
         except HTTPException:
             # Pre-write checks (404/409) — no files were replaced yet.

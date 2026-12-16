@@ -34,8 +34,10 @@ def _mapped_user(issuer: str, subject: str) -> dict | None:
     db = get_connection()
     try:
         row = db.execute(
-            "SELECT s.id,s.username,s.role FROM external_identities e "
-            "JOIN students s ON s.id=e.user_id WHERE e.issuer=? AND e.subject=?",
+            "SELECT s.id,s.username,s.role,COALESCE(a.session_version,0) AS session_version "
+            "FROM external_identities e JOIN students s ON s.id=e.user_id "
+            "LEFT JOIN account_state a ON s.id=a.user_id "
+            "WHERE e.issuer=? AND e.subject=? AND COALESCE(a.status,'active')='active'",
             (issuer, subject),
         ).fetchone()
         return dict(row) if row else None
@@ -148,7 +150,8 @@ def create_task_mcp(api_app: FastAPI, *, auth: OAuthProxy | None = None) -> Fast
     async def call_api(method: str, path: str, *, body: dict | None = None, write=False):
         user = current_author(write=write)
         jwt_token = create_token(
-            user_id=user["id"], username=user["username"], role=user["role"], expires_in_seconds=60
+            user_id=user["id"], username=user["username"], role=user["role"], expires_in_seconds=60,
+            session_version=user["session_version"],
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api_app),

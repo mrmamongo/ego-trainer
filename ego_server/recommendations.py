@@ -23,13 +23,12 @@ import sqlite3
 from dataclasses import dataclass, field
 
 from ego_server.catalog_visibility import ACTIVE_TASK_FILTER
+from ego_server.learning import task_filter
 
 
 #: Task kinds of the exam breakdown (``GET /progress/{student}/breakdown``).
 KIND_TAGS: tuple[str, ...] = ("bug", "modify", "new")
 
-#: Statuses that count as a passed task (``stale`` does not).
-PASSED_STATUSES: tuple[str, ...] = ("passed",)
 
 
 @dataclass
@@ -105,17 +104,9 @@ def passed_task_ids(db: sqlite3.Connection, student_id: str) -> set[str]:
 
     A task counts once even if several passed rows exist for it.
     """
-    rows = db.execute(
-        f"""SELECT DISTINCT p.task_id
-            FROM progress p
-            JOIN tasks ON tasks.id = p.task_id
-            WHERE p.student_id = ?
-              AND p.version = tasks.version
-              AND lower(p.status) IN ({",".join("?" for _ in PASSED_STATUSES)})
-              AND {ACTIVE_TASK_FILTER}""",
-        (student_id, *PASSED_STATUSES),
-    ).fetchall()
-    return {row[0] for row in rows}
+    from ego_server.review_progress import progress_rows
+
+    return {row["task_id"] for row in progress_rows(db, student_id) if row["credited"]}
 
 
 def project_tasks(db: sqlite3.Connection, project_id: str) -> list[tuple[str, list[str]]]:
@@ -147,19 +138,24 @@ def compute_readiness(
     return Readiness(met=met, passed=passed_count, required=rec.min_passed, per_kind=per_kind)
 
 
-def list_projects(db: sqlite3.Connection, student_id: str) -> list[dict]:
+def list_projects(db: sqlite3.Connection, student_id: str, *, viewer: dict | None = None) -> list[dict]:
     """Visible projects with the recommendation + this student's readiness."""
     rows = db.execute(
         """SELECT id, name, "order" AS ord, recommended_after FROM projects
            WHERE archived = 0 ORDER BY "order", id"""
     ).fetchall()
     passed = passed_task_ids(db, student_id)
+    access, params = task_filter(db, viewer or {"role": "student", "sub": student_id})
     out: list[dict] = []
     for row in rows:
         rec = decode_recommended(row["recommended_after"])
         readiness = None
         if rec is not None:
-            readiness = compute_readiness(rec, project_tasks(db, rec.project), passed).as_dict()
+            visible = _tasks_where(db, f"tasks.project_id = ? AND {access}", (rec.project, *params))
+            if visible:
+                readiness = compute_readiness(rec, visible, passed).as_dict()
+            else:
+                rec = None
         out.append(
             {
                 "id": row["id"],
@@ -195,10 +191,11 @@ def compute_breakdown(
 
 def breakdown(db: sqlite3.Connection, student_id: str, project: str | None) -> dict:
     """Exam breakdown of ``project`` (or of everything visible) for a student."""
+    access, params = task_filter(db, {"sub": student_id, "role": "student"})
     if project:
-        tasks = project_tasks(db, project)
-    else:
-        tasks = _tasks_where(db, "1 = 1", ())
+        access += " AND tasks.project_id = ?"
+        params.append(project)
+    tasks = _tasks_where(db, access, tuple(params))
     kinds, tags = compute_breakdown(tasks, passed_task_ids(db, student_id))
     return {"project": project, "kinds": kinds, "tags": tags}
 

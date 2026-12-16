@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, status
 from ego.catalog import CONTENT_ID_RE
 from ego_server.catalog_visibility import ACTIVE_LESSON_FILTER
 from ego_server.deps import CurrentUser, DbDep
+from ego_server.learning import task_filter
 from ego_server.models import LessonFull, LessonMeta
 
 
@@ -42,10 +43,14 @@ async def list_lessons(
     folder_id: Annotated[str | None, Query(description="Filter by folder id")] = None,
 ) -> list[LessonMeta]:
     """List visible lessons (metadata only). Optional ?folder_id=<id> filter."""
-    where = ACTIVE_LESSON_FILTER + (" AND lessons.folder_id = ?" if folder_id else "")
+    access, params = task_filter(db, user, "lessons")
+    where = f"{ACTIVE_LESSON_FILTER} AND {access}"
+    if folder_id:
+        where += " AND lessons.folder_id = ?"
+        params.append(folder_id)
     rows = db.execute(
         f"{_LESSONS_SQL} WHERE {where} {_LESSONS_ORDER}",
-        (folder_id,) if folder_id else (),
+        params,
     ).fetchall()
     return [_row_to_meta(r) for r in rows]
 
@@ -57,9 +62,10 @@ async def get_lesson(
     lesson_id: Annotated[str, Path(pattern=f"^{CONTENT_ID_RE}$")],
 ) -> LessonFull:
     """Get one lesson with its markdown body. 404 if unknown or hidden."""
+    access, params = task_filter(db, user, "lessons")
     row = db.execute(
-        f"{_LESSONS_SQL} WHERE lessons.id = ? AND {ACTIVE_LESSON_FILTER}",
-        (lesson_id,),
+        f"{_LESSONS_SQL} WHERE lessons.id = ? AND {ACTIVE_LESSON_FILTER} AND {access}",
+        (lesson_id, *params),
     ).fetchone()
     if row is None:
         raise HTTPException(

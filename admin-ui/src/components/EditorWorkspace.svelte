@@ -47,7 +47,26 @@
 	let activeBusy = $derived(!!activeState && (activeState.loading || activeState.saving || activeState.validating));
 	let globalBusy = $derived(Object.values(taskStates).some((task) => task.saving || task.validating));
 	let canWrite = $derived(!!activeState?.studio?.writable && canEdit && !activeState.draftConflict);
-	let editorValue = $derived(activeState && currentDoc ? activeState.buffers[currentDoc.file] : '');
+	let selectedSources = $state<Record<string, string>>({});
+	let challenge = $derived(activeState?.studio?.challenge);
+	let sourceFiles = $derived.by(() => {
+		if (!challenge) return [];
+		const groups = [
+			{ label: 'Стартовые файлы', sources: challenge.starter },
+			{ label: 'Эталон этапа', sources: challenge.stage_solution },
+			{ label: 'Итоговый эталон', sources: challenge.solution },
+		];
+		return groups.flatMap(group => Object.entries(group.sources).map(([path, text]) => ({
+			id: `${group.label} · ${path}`, path, text,
+		})));
+	});
+	let sourceFile = $derived(challenge && currentDoc?.file === 'solution_py'
+		? sourceFiles.find(file => file.id === selectedSources[currentDoc?.taskId || '']) ?? sourceFiles[0]
+		: undefined);
+	let editorValue = $derived(sourceFile?.text ?? (activeState && currentDoc ? activeState.buffers[currentDoc.file] : ''));
+	let editorLanguage = $derived(sourceFile
+		? (sourceFile.path.endsWith('.py') ? 'python' : 'markdown')
+		: currentDoc ? fileInfo[currentDoc.file].language : 'markdown');
 	let activePath = $derived(activeState && currentDoc ? pathFor(activeState, currentDoc.file) : '');
 	let filteredProjects = $derived(filterCatalog(catalog?.projects ?? [], query));
 
@@ -82,6 +101,7 @@
 		return { taskId, task, studio: null, buffers: { markdown: '', solution_py: '', tests_py: '' }, version: '', etag: '', loading: false, loadError: '', generation: 0, saving: false, validating: false, saveError: '', validateError: '', result: null, saved: null, notice: '', draftConflict: '', pendingDraft: null };
 	}
 	function pathFor(state: TaskState, file: FileKey): string {
+		if (file === 'solution_py' && (state.task?.challenge_stage || state.studio?.challenge)) return 'Файлы проекта';
 		const base = state.studio?.md_path || state.task?.md_path || `${state.task?.slug || state.task?.task_id || state.taskId}.md`;
 		if (file === 'markdown') return base;
 		return base.replace(/\.md$/i, fileInfo[file].suffix);
@@ -151,7 +171,7 @@
 		openDoc(task, taskId, 'markdown');
 		const state = await ensureLoaded(taskId, task);
 		if (request !== navigationRequest || !state) return;
-		if (incomingDraft) {
+		if (incomingDraft && !state.studio?.challenge) {
 			const candidateIdMatches = incomingDraft.task_id === taskId || incomingDraft.task_id === task?.task_id;
 			const matches = candidateIdMatches && incomingDraft.expected_version === state.version && incomingDraft.expected_content_etag === state.etag;
 			patchTask(taskId, { pendingDraft: incomingDraft, draftConflict: matches ? '' : `Черновик AI основан на другой версии (${incomingDraft.expected_version}); сервер сейчас на v${state.version}. Содержимое сохранено для ручного просмотра.`, notice: 'Предложение AI готово к просмотру.' });
@@ -302,8 +322,8 @@
 						{#if query || expanded[`f:${folder.id}`] !== false}<ul>
 							{#each folder.tasks as task (task.id)}
 								{@const state = taskStates[task.id]}
-								<li><button class="tree-row task" type="button" onclick={() => toggle(`t:${task.id}`)} aria-expanded={query || expanded[`t:${task.id}`] !== false} title={`${task.task_id} · ${task.title}`}><span class="chevron">{query || expanded[`t:${task.id}`] !== false ? '▾' : '▸'}</span><span class="node-icon task-icon">◇</span><span class="node-label"><strong>{task.task_id}</strong><small>{task.title || task.slug}</small></span>{#if state && isTaskDirty(state)}<span class="dirty-dot" aria-label="Есть несохранённые изменения">●</span>{/if}</button>
-									{#if query || expanded[`t:${task.id}`] !== false}<ul class="files">{#each fileKeys as file}<li><button class="tree-row file" type="button" class:current={activeKey === docKey(task.id, file)} onclick={() => void focusTask(task, file)}><span class="chevron"></span><span class="file-icon">{file === 'markdown' ? 'M' : 'Py'}</span><span class="node-label">{pathFor(state ?? emptyState(task.id, task), file).split(/[\\/]/).pop()}</span>{#if opened.some((doc) => doc.key === docKey(task.id, file))}<span class="opened-dot">{state && state.buffers[file] !== state.studio?.[file] ? '●' : ''}</span>{/if}</button></li>{/each}</ul>{/if}
+								<li><button class="tree-row task" type="button" onclick={() => toggle(`t:${task.id}`)} aria-expanded={query || expanded[`t:${task.id}`] !== false} title={`${task.task_id} · ${task.title}`}><span class="chevron">{query || expanded[`t:${task.id}`] !== false ? '▾' : '▸'}</span><span class="node-icon task-icon">◇</span><span class="node-label"><strong>{task.task_id}{task.challenge_stage ? ` · этап ${task.challenge_stage}` : ''}</strong><small>{task.title || task.slug}</small></span>{#if state && isTaskDirty(state)}<span class="dirty-dot" aria-label="Есть несохранённые изменения">●</span>{/if}</button>
+									{#if query || expanded[`t:${task.id}`] !== false}<ul class="files">{#each fileKeys as file}<li><button class="tree-row file" type="button" class:current={activeKey === docKey(task.id, file)} onclick={() => void focusTask(task, file)}><span class="chevron"></span><span class="file-icon">{task.challenge_stage && file === 'solution_py' ? '▤' : file === 'markdown' ? 'M' : 'Py'}</span><span class="node-label">{pathFor(state ?? emptyState(task.id, task), file).split(/[\\/]/).pop()}</span>{#if opened.some((doc) => doc.key === docKey(task.id, file))}<span class="opened-dot">{state && state.buffers[file] !== state.studio?.[file] ? '●' : ''}</span>{/if}</button></li>{/each}</ul>{/if}
 								</li>
 							{/each}
 						</ul>{/if}</li>
@@ -318,7 +338,23 @@
 		{#if activeState?.studio && currentDoc}
 			<header class="file-header"><div class="file-title"><small>{activeTask?.task_id ?? activeState.taskId} / {activeTask?.title ?? 'Задача'}</small><h2>{activePath}</h2></div><div class="file-meta"><span>v{activeState.studio.version}</span>{#if activeDirty}<span class="unsaved">● Изменено</span>{/if}<button type="button" onclick={() => void reloadActive()} disabled={activeBusy} aria-label="Перечитать активную задачу с сервера">↻</button></div></header>
 			{#if activeState.loadError}<p class="inline-error" role="alert">Не удалось обновить серверное состояние: {activeState.loadError}</p>{/if}
-			{#if !activeState.studio.writable}<p class="banner" role="status">Только чтение: {activeState.studio.read_only_reason || 'репозиторий контента закрыт для записи'}.</p>{:else if !canEdit}<p class="banner" role="status">Режим просмотра: наставник может читать содержимое задач, но не менять его.</p>{/if}
+			{#if challenge}
+				<div class="stage-head">
+					<strong>{challenge.name} · этап {challenge.stage} · только чтение</strong>
+					<small>Запуск {challenge.workspace.entry} · {challenge.workspace.include.join(', ')} · до {challenge.workspace.max_files} файлов, {challenge.workspace.max_bytes.toLocaleString('ru-RU')} байт</small>
+					{#if currentDoc.file === 'solution_py'}
+						{#if sourceFile}
+							<label>Файл проекта
+								<select value={sourceFile.id} onchange={event => {
+									if (currentDoc) selectedSources[currentDoc.taskId] = event.currentTarget.value;
+								}}>
+									{#each sourceFiles as file (file.id)}<option value={file.id}>{file.id}</option>{/each}
+								</select>
+							</label>
+						{:else}<span>В проекте нет доступных исходников.</span>{/if}
+					{/if}
+				</div>
+			{:else if !activeState.studio.writable}<p class="banner" role="status">Только чтение: {activeState.studio.read_only_reason || 'репозиторий контента закрыт для записи'}.</p>{:else if !canEdit}<p class="banner" role="status">Режим просмотра: наставник может читать содержимое задач, но не менять его.</p>{/if}
 			{#if activeState.draftConflict}<div class="banner conflict" role="alert">{activeState.draftConflict}<button type="button" onclick={() => discardTaskDraft(activeState.taskId)} disabled={activeBusy}>Отбросить локальный черновик и перечитать версию сервера</button></div>{/if}
 			{#if activeState.pendingDraft}<div class="banner proposal" role="status">Предложение AI ожидает проверки. Сверь идентификатор, версию и три файла перед применением.<button type="button" onclick={() => applyPendingDraft(activeState.taskId)} disabled={activeBusy}>Просмотреть и применить черновик</button></div>{/if}
 			{#if activeState.notice}<p class="notice" role="status">{activeState.notice}</p>{/if}
@@ -333,14 +369,18 @@
 			{:else if activeState?.loadError && !activeState.studio}<div class="center-state error" role="alert"><p>{activeState.loadError}</p><button type="button" onclick={() => void ensureLoaded(activeState.taskId, activeState.task, true)}>Повторить загрузку</button></div>
 			{/if}
 			<div class="monaco-host" hidden={!activeState?.studio || !currentDoc}>
-				<MonacoEditor documentId={currentDoc?.key ?? '__empty__'} value={editorValue} language={currentDoc ? fileInfo[currentDoc.file].language : 'markdown'} readOnly={!canWrite || activeBusy || !activeState?.studio} onChange={editValue} onSave={() => void saveActive()} />
+				<MonacoEditor documentId={sourceFile ? `${currentDoc?.key}::${sourceFile.id}` : currentDoc?.key ?? '__empty__'} value={editorValue} language={editorLanguage} readOnly={!canWrite || activeBusy || !activeState?.studio} onChange={editValue} onSave={() => void saveActive()} />
 			</div>
 		</div>
-		{#if activeState?.studio && currentDoc}<footer class="editor-footer"><span class="path-label" title={activePath}>{activePath}</span><span class="footer-right">{activeDirty ? 'Не сохранено' : 'Синхронизировано с сервером'} · v{activeState.studio.version}</span><div class="actions">{#if canEdit}<button type="button" onclick={bumpPatchVersion} disabled={!canWrite || activeBusy}>Версия +patch</button><button type="button" onclick={() => void validateActive()} disabled={!canWrite || activeBusy || !activeDirty}>{activeState.validating ? 'Проверяю…' : 'Проверить'}</button><button class="primary" type="button" onclick={() => void saveActive()} disabled={!canWrite || activeBusy || !activeDirty}>{activeState.saving ? 'Сохраняю…' : 'Сохранить'}</button><button type="button" onclick={() => void discardTaskDraft(activeState.taskId)} disabled={!activeDirty || activeBusy}>Отменить изменения</button>{/if}</div></footer>{/if}
+		{#if activeState?.studio && currentDoc}<footer class="editor-footer"><span class="path-label" title={activePath}>{activePath}</span><span class="footer-right">{activeDirty ? 'Не сохранено' : 'Синхронизировано с сервером'} · v{activeState.studio.version}</span><div class="actions">{#if canEdit && !challenge}<button type="button" onclick={bumpPatchVersion} disabled={!canWrite || activeBusy}>Версия +patch</button><button type="button" onclick={() => void validateActive()} disabled={!canWrite || activeBusy || !activeDirty}>{activeState.validating ? 'Проверяю…' : 'Проверить'}</button><button class="primary" type="button" onclick={() => void saveActive()} disabled={!canWrite || activeBusy || !activeDirty}>{activeState.saving ? 'Сохраняю…' : 'Сохранить'}</button><button type="button" onclick={() => void discardTaskDraft(activeState.taskId)} disabled={!activeDirty || activeBusy}>Отменить изменения</button>{/if}</div></footer>{/if}
 	</section>
 </div>
 
 <style>
+	.stage-head { display: grid; gap: 6px; padding: 10px 16px; border-bottom: 1px solid var(--border); font-size: 13px; overflow-wrap: anywhere; }
+	.stage-head small { color: var(--muted-foreground); }
+	.stage-head label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+	.stage-head select { min-width: 0; max-width: 100%; color: var(--foreground); background: var(--card); padding: 6px; border: 1px solid var(--border); border-radius: 6px; }
 	.workspace { position: relative; width: 100%; height: 100%; min-height: 0; display: grid; grid-template-columns: minmax(245px, 285px) minmax(0, 1fr); overflow: hidden; color: var(--foreground); background: var(--background); border: 1px solid var(--border); border-radius: 0; }
 	.mobile-toolbar { display: none; }
 	.explorer { min-width: 0; min-height: 0; overflow: auto; background: var(--card); border-right: 1px solid var(--border); }

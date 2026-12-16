@@ -532,9 +532,11 @@ def test_mentor_reads_student_breakdown(client, catalog_repo: Path, role):
     token, student_id = _student(client, "alice")
     for task_id in ("XL-A01", "XL-A05"):
         _passed(client, token, task_id)
-    from tests.conftest import create_test_user
+    from tests.conftest import assign_test_mentor, create_test_user
 
-    staff_token, _ = create_test_user(client, f"{role}1", "pw", role)
+    staff_token, staff_id = create_test_user(client, f"{role}1", "pw", role)
+    if role == "mentor":
+        assign_test_mentor(staff_id, student_id)
     r = client.get(
         f"/progress/{student_id}/breakdown?project=xl-a", headers=_auth_headers(staff_token)
     )

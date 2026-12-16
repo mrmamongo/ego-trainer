@@ -2,12 +2,12 @@
     import { onMount } from 'svelte';
     import Button from '../lib/components/ui/button/Button.svelte';
     import Card from '../lib/components/ui/card/Card.svelte';
+    import Ledger from './Ledger.svelte';
     import { dollars } from '../lib/format';
-    import { getAIAccount, updateAIAccess, creditAIAccount, getAIUsage, getAISubmissions,
-        type AIAccount, type AIUsage, type AISubmission } from '../api';
+    import { getAIAccount, updateAIAccess, creditAIAccount, getAISubmissions,
+        type AIAccount, type AISubmission } from '../api';
     let { studentId }: { studentId: string } = $props();
     let account = $state<AIAccount | null>(null);
-    let usage = $state<AIUsage[]>([]);
     let submissions = $state<AISubmission[]>([]);
     let enabled = $state(false);
     let required = $state(true);
@@ -17,8 +17,8 @@
     let creditId = '';
     let creditAmount = 0;
     async function load() {
-        const values = await Promise.all([getAIAccount(studentId), getAIUsage(studentId), getAISubmissions(studentId)]);
-        account = values[0]; usage = values[1]; submissions = values[2];
+        const values = await Promise.all([getAIAccount(studentId), getAISubmissions(studentId)]);
+        account = values[0]; submissions = values[1];
         enabled = account.enabled; required = account.defense_required;
     }
     onMount(() => { load().catch((e) => error = e.message); });
@@ -49,7 +49,7 @@
     <div class="admin-panel"><h3>Проверки понимания</h3>{#if !submissions.length}<p class="section-empty">Ученик ещё не проходил защиту решения.</p>{/if}
       {#each submissions as submission (submission.id)}<details class="defense-result"><summary><span>{submission.task_id} · версия {submission.version}</span><span class="admin-badge" class:success={submission.understanding === 'confirmed'} class:warning={submission.understanding === 'needs_review'}>{status(submission.understanding)}</span></summary>{#each submission.evidence as evidence}<blockquote><strong>{({ mechanism: 'Объяснение', trace: 'Разбор выполнения', transfer: 'Новый случай' } as Record<string, string>)[evidence.stage] || evidence.stage}</strong><p>{evidence.quote}</p></blockquote>{/each}</details>{/each}
     </div>
-    <div><h3 class="usage-title">Последние расходы</h3>{#if !usage.length}<div class="admin-state">Платных запросов пока нет.</div>{:else}<div class="admin-table-wrap"><table class="admin-table"><thead><tr><th>Модель</th><th>Назначение</th><th>Вход / выход</th><th class="num">Стоимость</th><th>Результат</th></tr></thead><tbody>{#each usage as row (row.id)}<tr><td>{row.model}</td><td>{row.purpose === 'guard' ? 'Проверка ответа' : 'Ассистент'}</td><td>{row.input_tokens} / {row.output_tokens}{row.estimated ? ' (оценка)' : ''}</td><td class="num">{dollars(row.cost_usd)}</td><td>{row.outcome}</td></tr>{/each}</tbody></table></div>{/if}</div>
+    <Ledger {studentId} onChanged={load} />
   {:else if error}<div><Button variant="outline" disabled={busy} onclick={() => action(async () => {})}>Повторить загрузку</Button></div>{:else}<div class="admin-state" role="status">Загружаю доступ и бюджет…</div>{/if}
 </section>
 
@@ -65,6 +65,6 @@
   .defense-result { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
   summary { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; cursor: pointer; font-size: 13px; }
   blockquote { border-left: 2px solid var(--primary); margin: 16px 0 0; padding-left: 14px; font-size: 13px; }blockquote strong { font-size: 12px; font-weight: 500; }blockquote p { color: var(--muted-foreground); margin: 6px 0 0; }
-  .usage-title { margin-bottom: 16px; }table { min-width: 600px; }
+
   @media (max-width: 1050px) { .access-grid { grid-template-columns: 1fr; } }
 </style>

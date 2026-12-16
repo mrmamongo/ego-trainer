@@ -57,7 +57,7 @@ Cogito выдаёт адрес моделей из `EGO_PUBLIC_URL` с путё�
 
 ## Реестр моделей
 
-В админке открой «Реестр моделей» и введи ключ сервисного аккаунта из рабочей области с подпиской OpenCode Go. Ключу нужен доступ к чтению моделей и к инференсу. Cogito проверяет ключ через каталог Go и шифрует его с помощью `EGO_SETTINGS_ENCRYPTION_KEY` перед записью в SQLite. При замене ключа применяй выбор моделей повторно. [Ключи и API OpenCode Go](https://opencode.ai/docs/console/harnesses/)
+В админке открой «Реестр моделей», выбери подключение и введи ключ сервисного аккаунта из рабочей области с подпиской OpenCode Go. Ключу нужен доступ к чтению моделей и к инференсу. Cogito проверяет ключ через каталог Go и шифрует его с помощью `EGO_SETTINGS_ENCRYPTION_KEY` перед записью в SQLite. При замене ключа Cogito обновляет подключение опубликованных моделей в Bifrost. Выполни тестовый запрос отдельно. [Ключи и API OpenCode Go](https://opencode.ai/docs/console/harnesses/)
 
 Для публикации моделей используй Bifrost 2.8 с включённым хранилищем конфигурации и шифрованием через `BIFROST_ENCRYPTION_KEY`. После включения шифрования укажи `"encrypted_provider_keys": true` в `EGO_VIBE`. Cogito добавит провайдера `cogito-opencode-go` и выделенный ключ для выбранных моделей. Затем их можно назначать ученикам в настройках агента. [Шифрование Bifrost](https://github.com/maximhq/bifrost/blob/dev/docs/deployment-guides/config-json/client.mdx#encryption-key)
 

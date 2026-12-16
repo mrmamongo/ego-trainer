@@ -49,7 +49,8 @@ def test_admin_ui_at_panel_and_landing_at_root(tmp_path: Path, monkeypatch: pyte
         root = client.get("/")
         assert root.status_code == 200
         assert "Твой первый код" in root.text
-        assert 'href="/panel"' in root.text
+        assert 'href="/student"' in root.text
+        assert 'href="/panel"' not in root.text
         panel = client.get("/panel")
         assert panel.status_code == 200
         assert "Cogito — Панель управления" in panel.text
@@ -60,4 +61,5 @@ def test_admin_ui_at_panel_and_landing_at_root(tmp_path: Path, monkeypatch: pyte
         assert student.status_code == 200
         assert "/static/student.js" in student.text
         assert "forgejo-login" in student.text
+        assert 'href="/panel?from=student"' in student.text
         assert client.get("/student/").status_code == 200

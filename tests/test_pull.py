@@ -30,7 +30,7 @@ def temp_db(monkeypatch):
 
 @pytest.fixture
 def server_client(temp_db, monkeypatch):
-    """FastAPI TestClient with 33 tasks imported, running on a real port."""
+    """FastAPI TestClient with every standalone task imported, running on a real port."""
     repo_root = Path(__file__).parent.parent
     monkeypatch.chdir(repo_root)
 
@@ -149,29 +149,30 @@ def test_pull_no_filter(ego_with_token, monkeypatch, capsys):
     assert "Specify" in captured.err
 
 
-def test_pull_all(ego_with_token, monkeypatch, capsys):
+def test_pull_all(ego_with_token, monkeypatch, capsys, task_files):
     tmp_path, client, token = ego_with_token
     _patch_urlopen(monkeypatch, client, token)
     rc = main(["pull", "--all"])
     assert rc == 0
     captured = capsys.readouterr()
-    assert "Pulled: 33" in captured.out
+    total = len(task_files)
+    assert f"Pulled: {total}, Errors: 0" in captured.out
     # Check files were created.
     tasks_dir = tmp_path / "tasks"
     assert tasks_dir.exists()
     # At least one .md and .py.
     md_files = list(tasks_dir.rglob("*.md"))
     py_files = list(tasks_dir.rglob("*.py"))
-    assert len(md_files) == 33
-    assert len(py_files) == 33
+    assert len(md_files) == total
+    assert len(py_files) == total
     # Cache.
     sol_files = list((tmp_path / ".ego" / "cache" / "sol").glob("*.py"))
-    assert len(sol_files) == 33
+    assert len(sol_files) == total
     cond_files = list((tmp_path / ".ego" / "cache" / "cond").glob("*.md"))
-    assert len(cond_files) == 33
+    assert len(cond_files) == total
     # Manifest.
     manifest = json.loads((tmp_path / ".ego" / "manifest.yaml").read_text("utf-8"))
-    assert len(manifest["tasks"]) == 33
+    assert len(manifest["tasks"]) == total
 
 
 def test_pull_block_filter(ego_with_token, monkeypatch, capsys):

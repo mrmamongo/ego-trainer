@@ -22,6 +22,8 @@ from ego.content_repo import read_project_files
 from ego.runner import DEFAULT_ENTRY, DEFAULT_INCLUDE
 from ego_server.catalog_visibility import ACTIVE_TASK_FILTER
 from ego_server.deps import CurrentUser, DbDep
+from ego_server.learning import task_filter
+from ego_server.review_progress import progress_rows
 from ego_server.models import (
     ChallengeDTO,
     ChallengeStageDTO,
@@ -44,15 +46,16 @@ async def get_challenge(folder_id: str, db: DbDep, user: CurrentUser) -> Challen
         2. Read its stages (``challenge_stage``) with the caller's progress
         3. Collect ``starter/`` next to the stage ``.md`` files
     """
+    access, params = task_filter(db, user, "f")
     folder = db.execute(
-        """SELECT f.id, f.project_id, f.code, f.name, f.description, f."order",
+        f"""SELECT f.id, f.project_id, f.code, f.name, f.description, f."order",
                   f.level, f.kind, f.workspace_json
            FROM folders f
            JOIN projects p ON p.id = f.project_id
-           WHERE f.id = ? AND f.kind = 'challenge' AND p.archived = 0
+           WHERE f.id = ? AND f.kind = 'challenge' AND p.archived = 0 AND {access}
            ORDER BY f.project_id
            LIMIT 1""",
-        (folder_id,),
+        (folder_id, *params),
     ).fetchone()
     if folder is None:
         raise HTTPException(
@@ -63,20 +66,24 @@ async def get_challenge(folder_id: str, db: DbDep, user: CurrentUser) -> Challen
     rows = db.execute(
         f"""SELECT tasks.id, tasks.title, tasks.level, tasks.version,
                    tasks.challenge_stage, COALESCE(tasks.theory, '[]') AS theory,
-                   tasks.md_path,
-                   COALESCE(pr.status, ?) AS status,
-                   COALESCE(pr.passed_tests, 0) AS passed_tests,
-                   COALESCE(pr.total_tests, 0) AS total_tests
+                   tasks.md_path
             FROM tasks
-            LEFT JOIN progress pr ON pr.task_id = tasks.id
-                 AND pr.version = tasks.version AND pr.student_id = ?
             WHERE tasks.folder_id = ? AND tasks.project_id = ?
               AND tasks.challenge_stage IS NOT NULL AND {ACTIVE_TASK_FILTER}
             ORDER BY tasks.challenge_stage""",
-        (NEW_STATUS, user["sub"], folder["id"], folder["project_id"]),
+        (folder["id"], folder["project_id"]),
     ).fetchall()
 
+    effective = {
+        row["task_id"]: row for row in progress_rows(db, user["sub"]) if row["effective_version"]
+    }
     stages = [_stage(i, row) for i, row in enumerate(rows)]
+    for stage in stages:
+        progress = effective.get(stage.id)
+        if progress:
+            stage.status = "passed" if progress["credited"] else progress["review_status"]
+            stage.passed_tests = progress["passed_tests"]
+            stage.total_tests = progress["total_tests"]
     # The first stage the student has not passed yet is where «Начать» goes.
     current = next((s.number for s in stages if s.status != "passed"), 0)
     for stage in stages:
@@ -107,9 +114,7 @@ def _stage(index: int, row) -> ChallengeStageDTO:
         order=index,
         level=row["level"],
         version=row["version"],
-        status=row["status"],
-        passed_tests=row["passed_tests"],
-        total_tests=row["total_tests"],
+        status=NEW_STATUS,
     )
 
 

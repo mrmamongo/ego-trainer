@@ -8,6 +8,8 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import Request
 
+from ego_server.review_progress import progress_rows
+
 _BOT_UA = re.compile(r"bot|crawl|spider|curl", re.IGNORECASE)
 _SAFE_KEY = re.compile(r"[^0-9A-Za-z._-]+")
 
@@ -39,7 +41,9 @@ def record_event(
     return True
 
 
-def analytics_snapshot(db: sqlite3.Connection, days: int) -> dict:
+def analytics_snapshot(
+    db: sqlite3.Connection, days: int, learner_ids: set[str] | None = None,
+) -> dict:
     """Return daily counters and learning aggregates for the requested UTC window."""
     today = datetime.now(UTC).date()
     start = (today - timedelta(days=days - 1)).isoformat()
@@ -64,25 +68,32 @@ def analytics_snapshot(db: sqlite3.Connection, days: int) -> dict:
            WHERE day = ? AND metric = 'extension_active'""",
         (end,),
     ).fetchone()["count"]
+    run_scope = student_scope = ""
+    params = []
+    if learner_ids is not None:
+        marks = ",".join("?" for _ in learner_ids) or "NULL"
+        run_scope = f" AND student_id IN ({marks})"
+        student_scope = f" AND id IN ({marks})"
+        params = sorted(learner_ids)
     active_today = db.execute(
-        "SELECT COUNT(DISTINCT student_id) AS count FROM runs WHERE substr(created_at, 1, 10) = ?",
-        (end,),
+        "SELECT COUNT(DISTINCT student_id) AS count FROM runs WHERE substr(created_at, 1, 10) = ?" + run_scope,
+        (end, *params),
     ).fetchone()["count"]
     week_start = (datetime.now(UTC) - timedelta(days=6)).isoformat()
     active_week = db.execute(
         """SELECT COUNT(DISTINCT student_id) AS count FROM runs
-           WHERE julianday(created_at) >= julianday(?)""",
-        (week_start,),
+           WHERE julianday(created_at) >= julianday(?)""" + run_scope,
+        (week_start, *params),
     ).fetchone()["count"]
-    solved = db.execute(
-        """SELECT COUNT(*) AS count FROM progress
-           WHERE status = 'passed' AND substr(last_run_at, 1, 10) BETWEEN ? AND ?""",
-        (start, end),
-    ).fetchone()["count"]
+    solved = sum(
+        1 for row in progress_rows(db) if row["credited"]
+        and (learner_ids is None or row["student_id"] in learner_ids)
+        and start <= (row["decision_at"] or row["last_run_at"] or "")[:10] <= end
+    )
     registrations = db.execute(
         """SELECT COUNT(*) AS count FROM students
-           WHERE role = 'student' AND substr(created_at, 1, 10) BETWEEN ? AND ?""",
-        (start, end),
+           WHERE role = 'student' AND substr(created_at, 1, 10) BETWEEN ? AND ?""" + student_scope,
+        (start, end, *params),
     ).fetchone()["count"]
 
     return {

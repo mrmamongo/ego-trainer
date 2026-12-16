@@ -20,8 +20,6 @@ imports, temp dir). For prod — Docker container per check (ADR-0014).
 from __future__ import annotations
 
 import json
-import sqlite3
-import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, status
@@ -39,7 +37,9 @@ from ego.runner import project_view
 from ego_server.catalog_visibility import ACTIVE_TASK_FILTER
 from ego_server.db_helpers import get_task_meta
 from ego_server.deps import CurrentUser, DbDep
+from ego_server.learning import require_task_access
 from ego_server.models import CheckRequest, CheckResponse, TestResultDTO
+from ego_server.review_runs import record_attempt, test_snapshot
 from ego_server.service_settings import load_settings
 
 
@@ -63,6 +63,7 @@ async def check_solution(body: CheckRequest, db: DbDep, user: CurrentUser) -> Ch
         5. Return CheckResponse
     """
     student_id = user["sub"]
+    require_task_access(db, user, body.task_id)
     config = load_settings(db)
 
     # 1. Validate task exists.
@@ -96,6 +97,7 @@ async def check_solution(body: CheckRequest, db: DbDep, user: CurrentUser) -> Ch
     # 3. Run checker (sandbox: timeout 5s, no network, temp dir).
     if stage == "files":
         stages, workspace = _challenge(db, meta)
+        snapshot = test_snapshot(task, stages, workspace)
         try:
             result = await run_in_threadpool(
                 run_stage_check,
@@ -110,7 +112,7 @@ async def check_solution(body: CheckRequest, db: DbDep, user: CurrentUser) -> Ch
         log = format_stage_check_result(result)
     else:
         assert body.student_code is not None  # _submission_shape guarantees it
-        workspace = None
+        snapshot = test_snapshot(task, [], None)
         result = await run_in_threadpool(
             run_check, task, body.student_code, timeout=config.check_timeout_seconds
         )
@@ -118,15 +120,11 @@ async def check_solution(body: CheckRequest, db: DbDep, user: CurrentUser) -> Ch
 
     # 4. Store progress + run log.
     now = datetime.now(timezone.utc).isoformat()
-    _store_progress(
-        db,
-        student_id,
-        body.task_id,
-        meta["version"],
-        result,
-        now,
-        log=log,
-        files=files,
+    record_attempt(
+        db, student_id, body.task_id, meta["version"],
+        "error" if result.status == "no_tests" else result.status,
+        result.passed_tests, result.total_tests, result.solution_hash, log, now,
+        source="server", student_code=body.student_code, files=files, snapshot=snapshot,
     )
 
     from ego_server.ai import record_submission
@@ -239,98 +237,3 @@ def _challenge(db, meta: dict) -> tuple[list[StageTests], dict | None]:
     ]
     workspace = json.loads(folder["workspace_json"]) if folder["workspace_json"] else None
     return stages, workspace
-
-
-# === Progress + run log ===
-
-
-def _store_progress(
-    db: sqlite3.Connection,
-    student_id: str,
-    task_id: str,
-    version: str,
-    result,
-    now: str,
-    *,
-    log: str | None = None,
-    files: dict[str, str] | None = None,
-) -> None:
-    """Upsert progress + insert run log (same logic as POST /progress/push).
-
-    ``files`` (a challenge submission) is kept whole in ``runs.files_json``;
-    ``log`` defaults to :func:`format_check_result` of the result.
-    """
-    # Map checker status to progress status.
-    status_map = {
-        "passed": "passed",
-        "partial": "partial",
-        "failed": "failed",
-        "error": "error",
-        "timeout": "timeout",
-        "no_tests": "error",
-    }
-    prog_status = status_map.get(result.status, "error")
-    log_text = format_check_result(result) if log is None else log
-
-    existing = db.execute(
-        "SELECT attempts FROM progress WHERE student_id = ? AND task_id = ? AND version = ?",
-        (student_id, task_id, version),
-    ).fetchone()
-
-    if existing is None:
-        attempts = 1
-        db.execute(
-            """INSERT INTO progress
-            (student_id, task_id, version, status, attempts,
-             passed_tests, total_tests, last_run_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                student_id,
-                task_id,
-                version,
-                prog_status,
-                attempts,
-                result.passed_tests,
-                result.total_tests,
-                now,
-            ),
-        )
-    else:
-        attempts = existing["attempts"] + 1
-        db.execute(
-            """UPDATE progress SET
-            status = ?, attempts = ?, passed_tests = ?,
-            total_tests = ?, last_run_at = ?
-            WHERE student_id = ? AND task_id = ? AND version = ?""",
-            (
-                prog_status,
-                attempts,
-                result.passed_tests,
-                result.total_tests,
-                now,
-                student_id,
-                task_id,
-                version,
-            ),
-        )
-
-    # Insert run log.
-    run_id = uuid.uuid4().hex[:12]
-    db.execute(
-        """INSERT INTO runs
-        (id, student_id, task_id, version, solution_hash, status, log,
-         files_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (
-            run_id,
-            student_id,
-            task_id,
-            version,
-            result.solution_hash,
-            prog_status,
-            log_text[:8192],
-            json.dumps(files, ensure_ascii=False) if files is not None else None,
-            now,
-        ),
-    )
-    db.commit()

@@ -167,7 +167,10 @@ def test_check_stores_progress(client):
         headers=_auth_headers(token),
     )
     # Check progress via GET /progress/<student_id> (mentor only).
-    m_token, _ = _register_and_login(client, role="mentor", username="mentor1")
+    from tests.conftest import assign_test_mentor
+
+    m_token, mentor_id = _register_and_login(client, role="mentor", username="mentor1")
+    assign_test_mentor(mentor_id, student_id)
     r = client.get(f"/progress/{student_id}", headers=_auth_headers(m_token))
     assert r.status_code == 200
     data = r.json()
@@ -185,7 +188,10 @@ def test_check_increments_attempts(client):
     }
     client.post("/check", json=body, headers=_auth_headers(token))
     client.post("/check", json=body, headers=_auth_headers(token))
-    m_token, _ = _register_and_login(client, role="mentor", username="mentor2")
+    from tests.conftest import assign_test_mentor
+
+    m_token, mentor_id = _register_and_login(client, role="mentor", username="mentor2")
+    assign_test_mentor(mentor_id, student_id)
     r = client.get(f"/progress/{student_id}", headers=_auth_headers(m_token))
     assert r.status_code == 200
     assert r.json()[0]["attempts"] == 2

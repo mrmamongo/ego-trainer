@@ -235,7 +235,10 @@ def test_analytics_requires_mentor_and_returns_learning_activity(client):
     assert client.get(
         "/admin/analytics", headers={"Authorization": f"Bearer {student_token}"}
     ).status_code == 403
-    mentor_token, _ = create_test_user(client, "mentor", "pw", "mentor")
+    from tests.conftest import assign_test_mentor
+
+    mentor_token, mentor_id = create_test_user(client, "mentor", "pw", "mentor")
+    assign_test_mentor(mentor_id, student_id)
 
     client.get("/", headers={"User-Agent": "Mozilla/5.0"})
     from ego_server.db import get_connection

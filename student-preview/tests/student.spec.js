@@ -294,7 +294,7 @@ test('the cabinet session opens the panel and saves agent settings for a student
   const shell = await readFile(new URL('../../ego_server/static/admin.html', import.meta.url), 'utf8');
   const modelAccess = {
     configured: true, enabled: true, models: ['mock/small'], model_options: ['mock/small', 'mock/large'],
-    token_limit: 100, tokens_used: 15, window: '24h',
+    token_limit: 100, tokens_used: 15, window: '24h', has_key: true, reset_at: '2026-03-01T10:00:00Z',
   };
   const agentBehavior = {
     instructions: '', require_read_approval: false, allow_edits: true, allow_skills: true, allow_docs_mcp: true,
@@ -304,7 +304,14 @@ test('the cabinet session opens the panel and saves agent settings for a student
     expect(route.request().headers().authorization).toBe('Bearer test-token');
     return route.fulfill({ json: { user_id: 'egor', username: 'Егор', role: 'admin' } });
   });
-  await page.route('**/admin/students', route => route.fulfill({ json: [{
+  await page.route('**/admin/users/lena/account', route => route.fulfill({ json: {
+    id: 'lena', username: 'Лена', role: 'student', status: 'active', sessions: [],
+    identity: null, approval: null, local_enabled: false, forgejo_enabled: true,
+  } }));
+  await page.route('**/admin/learning/students/lena/policy', route => route.fulfill({ json: {
+    policy: agentBehavior, profiles: [], personal: false,
+  } }));
+  await page.route('**/admin/users', route => route.fulfill({ json: [{
     student_id: 'lena', username: 'Лена', role: 'student',
     tasks_total: 0, tasks_passed: 0, tasks_partial: 0, tasks_failed: 0,
   }] }));
@@ -312,8 +319,8 @@ test('the cabinet session opens the panel and saves agent settings for a student
   await page.route('**/admin/vibe/students/lena/access', route => {
     if (route.request().method() === 'GET') return route.fulfill({ json: modelAccess });
     const body = route.request().postDataJSON();
-    expect(body).toEqual({ enabled: true, models: ['mock/small', 'mock/large'], token_limit: 200 });
-    return route.fulfill({ json: { ...modelAccess, ...body } });
+    expect(body).toEqual({ enabled: true, models: ['mock/small', 'mock/large'], token_limit: 200, window_hours: 48 });
+    return route.fulfill({ json: { ...modelAccess, ...body, window: '48h' } });
   });
   await page.route('**/admin/vibe/students/lena/behavior', route => {
     if (route.request().method() === 'GET') return route.fulfill({ json: agentBehavior });
@@ -330,10 +337,13 @@ test('the cabinet session opens the panel and saves agent settings for a student
   expect(await page.evaluate(() => localStorage.getItem('ego_admin_token'))).toBeNull();
   await page.getByRole('button', { name: 'Пользователи' }).click();
   await page.getByRole('button', { name: 'Лена', exact: true }).click();
+  await page.getByRole('button', {name:'Агент Pi', exact:true}).click();
   await page.getByLabel('Общий лимит токенов').fill('200');
+  await page.getByLabel('Период, часов').fill('48');
   await page.getByRole('checkbox', { name: 'mock/large' }).check();
   await page.getByRole('button', { name: 'Сохранить доступ' }).click();
   await expect(page.getByText('Доступ обновлён.')).toBeVisible();
+  await expect(page.getByText(/Осталось 185 токенов/)).toBeVisible();
   await page.getByLabel('Инструкции для агента').fill('Сначала объясни план.');
   await page.getByRole('checkbox', { name: 'Запрашивать разрешение на чтение файлов' }).check();
   await page.getByRole('button', { name: 'Сохранить поведение' }).click();
@@ -347,8 +357,11 @@ test('the model registry saves a write-only Go key and publishes selected models
   const initial = {
     revision: 0, credential_saved: false, vault_ready: true, gateway_ready: true,
     catalog: [], published_models: [], credential_pending: false, configured_models: [],
+    connection: { provider: 'cogito-opencode-go', name: 'OpenCode Go', active: true },
+    connections: [{ provider: 'cogito-opencode-go', name: 'OpenCode Go', active: true }],
+    assignments: [], admin_locked: false, expired: false,
   };
-  const catalog = [{ id: 'coding-go', name: 'Coding Go', context: 65536 }];
+  const catalog = [{ id: 'coding-go', name: 'Coding Go', context: 65536, enabled: true, tools: true, input_price: '1', output_price: '2' }];
   await page.route('**/panel?from=student', route => route.fulfill({ body: shell, contentType: 'text/html; charset=utf-8' }));
   await page.route('**/auth/panel-session', route => route.fulfill({ json: {
     user_id: 'egor', username: 'Егор', role: 'admin',
@@ -366,6 +379,14 @@ test('the model registry saves a write-only Go key and publishes selected models
       ...initial, revision: 2, credential_saved: true, published_models: ['coding-go'], catalog,
     } });
   });
+  await page.route('**/admin/model-registry/connections/cogito-opencode-go/model', route => {
+    const body = route.request().postDataJSON();
+    expect(body).toMatchObject({ revision: 2, name: 'Учебная', model: 'coding-go', enabled: true });
+    return route.fulfill({ json: {
+      ...initial, revision: 3, credential_saved: true, published_models: ['coding-go'],
+      catalog: [{ ...catalog[0], name: body.name }],
+    } });
+  });
   await signIn(page);
   await page.goto('/panel?from=student');
   await page.getByRole('button', { name: 'Реестр моделей' }).click();
@@ -376,6 +397,11 @@ test('the model registry saves a write-only Go key and publishes selected models
   await page.getByRole('checkbox', { name: /Coding Go/ }).check();
   await page.getByRole('button', { name: 'Применить в Bifrost' }).click();
   await expect(page.getByText('Модели доступны для выдачи ученикам.')).toBeVisible();
+  await page.getByRole('button', { name: 'Настроить', exact: true }).click();
+  await page.getByLabel('Отображаемое имя').fill('Учебная');
+  await page.getByRole('button', { name: 'Сохранить модель' }).click();
+  await expect(page.getByText('Карточка модели сохранена.')).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: /Учебная/ })).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -389,6 +415,31 @@ test('guest can sign in on a direct task link and stays on that task', async ({ 
   await page.getByRole('button', { name: 'Войти →' }).click();
   await expect(page).toHaveURL('/student/tasks/F10');
   await expect(page.getByRole('heading', { name: 'Возвращаем результат', exact: true })).toBeVisible();
+});
+
+test('switching courses filters the dashboard, next task, sidebar and lesson search', async ({ page }) => {
+  const errors = await mockApi(page);
+  await page.route('**/projects', route => route.fulfill({ json: [
+    { id: 'python', name: 'Python с нуля', order: 0, course_id: 'manual', course_name: 'Ручной кодинг' },
+    { id: 'xl', name: 'XL-A', order: 1, course_id: 'vibe', course_name: 'Вайбкодинг' },
+  ] }));
+  await signIn(page);
+  await page.goto('/student');
+  const picker = page.getByLabel('Учебный курс');
+  await picker.selectOption('vibe');
+  await expect(page.locator('.sidebar-progress-head')).toContainText('0 из 1');
+  await expect(page.locator('.overall-number')).toHaveText('0 из 1');
+  await expect(page.getByRole('link', {name:/Читать условие/})).toHaveAttribute('href','/student/tasks/XL-A02');
+  await expect(page.locator('.project-progress-row')).toHaveCount(1);
+  await page.locator('#sidebar-search').fill('команда записи');
+  await expect(page.locator('#sidebar-catalog')).toContainText('Ничего не нашлось');
+  await picker.selectOption('manual');
+  await expect(page.locator('#sidebar-search')).toHaveValue('');
+  await expect(page.locator('.overall-number')).toHaveText('1 из 5');
+  await expect(page.getByRole('link', {name:/Читать условие/})).toHaveAttribute('href','/student/tasks/V02');
+  await picker.selectOption({label:'Все курсы'});
+  await expect(page.locator('.overall-number')).toHaveText('1 из 6');
+  expect(errors).toEqual([]);
 });
 
 test('dashboard counts credited tasks once and keeps the next task one click away', async ({ page }) => {

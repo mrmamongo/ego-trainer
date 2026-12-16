@@ -669,6 +669,27 @@ def test_dry_run_prints_plan_without_side_effects(tmp_path, capsys):
     assert sorted(p.name for p in (root / "content" / "projects").iterdir()) == ["python-start"]
 
 
+def test_operations_log_records_only_real_attempts(tmp_path):
+    root = _make_prod(tmp_path)
+    cfg = _new_image_release(root)
+    with sqlite3.connect(cfg.live_db) as conn:
+        conn.executescript((REPO_ROOT / "ego_server/learning_schema.sql").read_text(encoding="utf-8"))
+        for dry_run in (True, False):
+            fake = FakeRunner(_docker_outputs())
+            result = release.run_release(
+                cfg, run=as_runner(fake, dry_run=dry_run), fetch=FakeFetch(),
+                getuid=lambda: 1000, dry_run=dry_run,
+            )
+            assert result == release.EXIT_OK
+            rows = conn.execute(
+                "SELECT name, image, state FROM deployment_events ORDER BY id"
+            ).fetchall()
+            assert rows == ([] if dry_run else [
+                (cfg.name, cfg.new_image, "running"), (cfg.name, cfg.new_image, "published")
+            ])
+    assert not cfg.lock_path.exists()
+
+
 def test_dry_run_content_only(tmp_path, capsys):
     root = _make_prod(tmp_path)
     content = tmp_path / "new"

@@ -13,6 +13,7 @@
     let dirty = $state(false);
     let mainKey = $state('');
     let guardKey = $state('');
+    let clearKeys = $state<Record<string, boolean>>({});
     async function load() { error = ''; try { config = await getAISettings(); } catch (failure) { error = (failure as Error).message; } }
     onMount(() => { void load(); });
     function changed() { saved = false; dirty = true; onDirtyChange(true); }
@@ -22,10 +23,10 @@
         busy = true; onBusyChange(true); error = ''; saved = false;
         try {
             config = await saveAISettings({ ...config,
-                main: { ...config.main, ...(mainKey ? { api_key: mainKey } : {}) },
-                guard: { ...config.guard, ...(guardKey ? { api_key: guardKey } : {}) },
+                main: { ...config.main, ...(mainKey || clearKeys.main ? { api_key: mainKey } : {}) },
+                guard: { ...config.guard, ...(guardKey || clearKeys.guard ? { api_key: guardKey } : {}) },
             });
-            mainKey = ''; guardKey = ''; saved = true; dirty = false; onDirtyChange(false);
+            mainKey = ''; guardKey = ''; clearKeys = {}; saved = true; dirty = false; onDirtyChange(false);
         } catch (e) { error = (e as Error).message; }
         finally { busy = false; onBusyChange(false); }
     }
@@ -44,17 +45,29 @@
             {@const model = name === 'main' ? config.main : config.guard}
             <Card class="gap-6 p-6">
               <div class="model-heading"><span class="model-icon"><Icon name={name === 'main' ? 'ai' : 'shield'} size={20} /></span><div><h3>{name === 'main' ? 'Основная модель' : 'Проверяющая модель'}</h3><p>{name === 'main' ? 'Подсказки, объяснения и диалог о решении' : 'Проверка ответа перед выдачей ученику'}</p></div></div>
+              {#if model.registry_provider}<p class="admin-notice">Управляется в реестре моделей · {model.registry_provider}</p>{/if}
+              <fieldset class="ai-fields admin-stack" disabled={!!model.registry_provider}>
               <label class="admin-field">Адрес API<input type="url" bind:value={model.base_url} placeholder="https://gateway.example/v1" /><small>Укажи базовый адрес, включая /v1, если его требует провайдер.</small></label>
               <label class="admin-field">Идентификатор модели<input bind:value={model.model} placeholder="Точное название у провайдера" /></label>
               <label class="admin-field"><span class="key-label">API-ключ<span class="admin-badge">{model.api_key_set ? 'Сохранён' : 'Не задан'}</span></span>
                 {#if name === 'main'}<input type="password" bind:value={mainKey} autocomplete="new-password" placeholder={model.api_key_set ? 'Оставь пустым, чтобы сохранить ключ' : 'Ключ доступа провайдера'} />
                 {:else}<input type="password" bind:value={guardKey} autocomplete="new-password" placeholder={model.api_key_set ? 'Оставь пустым, чтобы сохранить ключ' : 'Ключ доступа провайдера'} />{/if}
-                <small>Пустое поле сохраняет текущий ключ.</small>
+                <small>При смене адреса укажи новый ключ или удали сохранённый.</small>
               </label>
+              {#if model.api_key_set && !model.registry_provider && !(name === 'main' ? mainKey : guardKey)}
+                <label class="admin-toggle"><input type="checkbox" bind:checked={clearKeys[name]} />Удалить ключ при сохранении</label>
+              {/if}
               <div class="pricing"><h4>Стоимость за миллион токенов</h4><div class="price-fields"><label class="admin-field">Вход, USD<input type="number" min="0" step="any" bind:value={model.input_usd_per_million} required /></label><label class="admin-field">Выход, USD<input type="number" min="0" step="any" bind:value={model.output_usd_per_million} required /></label></div></div>
+              </fieldset>
               <details class="model-options"><summary>Параметры ответа</summary><div><label class="admin-field">Максимум выходных токенов<input type="number" min="128" max="4096" bind:value={model.max_output_tokens} required /></label><label class="admin-toggle"><input type="checkbox" bind:checked={model.json_mode} /><span>API поддерживает JSON mode</span></label></div></details>
             </Card>
           {/each}
+        </div>
+        <div class="admin-panel price-fields">
+          <label class="admin-field">Тайм-аут, с<input type="number" min="1" max="120" bind:value={config.timeout_seconds} required /></label>
+          <label class="admin-field">Ходов в диалоге<input type="number" min="6" max="40" bind:value={config.max_turns} required /></label>
+          <label class="admin-field">Контекст, байт<input type="number" min="8000" max="128000" bind:value={config.max_context_bytes} required /></label>
+          <label class="admin-field">Ответ, байт<input type="number" min="1000" max="32000" bind:value={config.max_reply_bytes} required /></label>
         </div>
       </fieldset>
       <div class="admin-save-bar"><p>{dirty ? 'Есть несохранённые изменения' : 'Настройки моделей применяются к новым запросам'}</p><Button disabled={busy || !dirty} type="submit">{busy ? 'Сохраняю…' : 'Сохранить настройки'}</Button></div>

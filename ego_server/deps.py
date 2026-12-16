@@ -11,6 +11,7 @@ from typing import Annotated
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from ego_server.accounts import authenticated_user
 from ego_server.auth import decode_token
 from ego_server.db import get_connection
 
@@ -53,14 +54,7 @@ def get_current_user(
             detail=f"Invalid token: {e}",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    row = db.execute(
-        "SELECT id,username,role FROM students WHERE id=?", (claims.get("sub"),)
-    ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=401, detail="This account no longer exists")
-    # Privileges are current DB state, so a deleted/demoted account cannot keep
-    # administering the service with a previously issued JWT.
-    return {**claims, "username": row["username"], "role": row["role"]}
+    return authenticated_user(db, claims)
 
 
 CurrentUser = Annotated[dict, Depends(get_current_user)]

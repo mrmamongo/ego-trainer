@@ -2,6 +2,8 @@
 	import { onMount, onDestroy } from 'svelte';
 	import {
 		exportDeployment,
+		testAI,
+		listModels,
 		getSettings,
 		saveSettings,
 		syncContent,
@@ -23,8 +25,35 @@
 		onBusyChange?: (busy: boolean) => void;
 	} = $props();
 
-	type Tab = 'general' | 'content' | 'deployment';
+	import { request } from '../api';
+	type Tab = 'general' | 'content' | 'deployment' | 'assistant';
 	let activeTab = $state<Tab>('general');
+	let models = $state<string[]>([]);
+	let providerNotice = $state('');
+	let preview = $state<{ sync: { added: number; updated: number; errors: number; lessons_deleted: number; error_details: string };
+		changed: {id:string;version:string}[]; missing: string[]; stale_delta: number; plan_id: string }>();
+	async function probe(modelsOnly: boolean) {
+		providerNotice = actionError = '';
+		syncBusy = true;
+		try {
+			if (modelsOnly) {
+				models = await listModels();
+				providerNotice = 'Получено моделей — ' + models.length;
+			} else {
+				const result = await testAI();
+				providerNotice = result.model + ' · ' + result.latency_ms + ' мс · ' + result.answer;
+			}
+		} catch(e) { actionError = (e as Error).message; }
+		finally { syncBusy = false; }
+	}
+	async function previewSync() {
+		preview = undefined;
+		syncError = '';
+		syncBusy = true;
+		try { preview = await request('POST', '/admin/sync/preview'); }
+		catch (e) { syncError = (e as Error).message; }
+		finally { syncBusy = false; }
+	}
 	let snapshot = $state<SettingsSnapshot | null>(null);
 	let config = $state<ConsoleConfig | null>(null);
 	let loading = $state(true);
@@ -57,6 +86,7 @@
 	}
 
 	function setBaseline(data: SettingsSnapshot) {
+		preview = undefined;
 		snapshot = data;
 		config = copyConfig(data.config);
 		apiKey = '';
@@ -92,7 +122,7 @@
 
 	function lockMessage(field: string): string {
 		const variable = snapshot?.locked_fields?.[field];
-		return variable ? `Задано переменной окружения ${variable}; изменить здесь нельзя.` : '';
+		return variable ? 'Управляется через ' + variable : '';
 	}
 
 	function handleIncomingDraft(incoming: SettingsDraft | null | undefined) {
@@ -187,15 +217,15 @@
 	}
 
 	async function runSync() {
-		if (!snapshot || dirty || syncBusy) return;
+		if (!snapshot || dirty || syncBusy || !preview || preview.sync.errors) return;
 		syncBusy = true;
 		syncError = '';
 		syncResult = null;
 		try {
-			syncResult = await syncContent(snapshot.config.content_path);
+			syncResult = await syncContent(snapshot.config.content_path, preview.plan_id);
 			logs = null;
 		} catch (error) { syncError = (error as Error).message || 'Не удалось синхронизировать контент.'; }
-		finally { syncBusy = false; }
+		finally { syncBusy = false; preview = undefined; }
 	}
 
 	function redactSecrets(text: string): string {
@@ -280,7 +310,12 @@
 
 		{#if dirty}
 			<div class="dirty-bar">
-				<span>Есть несохранённые изменения</span>
+				<details><summary>Есть несохранённые изменения</summary>
+					{#each Object.keys(config) as field}
+						{#if snapshot.config[field] !== config[field]}<p>{field} · {snapshot.config[field] ?? '—'} → {config[field] ?? '—'}</p>{/if}
+					{/each}
+					{#if clearApiKey || apiKey}<p>Ключ AI · {clearApiKey ? 'удалить' : 'заменить'}</p>{/if}
+				</details>
 				<div class="actions">
 					<button type="button" onclick={revert}>Отменить</button>
 					<button type="button" onclick={() => void loadSettings()} disabled={loading}>Перезагрузить</button>
@@ -291,6 +326,7 @@
 
 		<nav class="tabs" aria-label="Категории настроек">
 			<button class:active={activeTab === 'general'} aria-current={activeTab === 'general' ? 'page' : undefined} type="button" onclick={() => activeTab = 'general'}>Общие</button>
+			<button class:active={activeTab === 'assistant'} aria-current={activeTab === 'assistant' ? 'page' : undefined} type="button" onclick={() => activeTab = 'assistant'}>AI-помощник</button>
 			<button class:active={activeTab === 'content'} aria-current={activeTab === 'content' ? 'page' : undefined} type="button" onclick={() => activeTab = 'content'}>Контент</button>
 			<button class:active={activeTab === 'deployment'} aria-current={activeTab === 'deployment' ? 'page' : undefined} type="button" onclick={() => activeTab = 'deployment'}>Развёртывание</button>
 		</nav>
@@ -310,6 +346,33 @@
 					<label class="field"><span>Максимальный размер кода, символов</span><input type="number" min="1000" max="500000" bind:value={config.max_code_chars} disabled={isLocked('max_code_chars')} />{#if isLocked('max_code_chars')}<small>{lockMessage('max_code_chars')}</small>{/if}</label>
 				</div>
 			</div>
+		{:else if activeTab === 'assistant'}
+			<section class="panel admin-stack">
+				<h3>Помощник администратора</h3>
+				<label class="toggle"><input type="checkbox" bind:checked={config.ai_enabled} disabled={isLocked('ai_enabled')} /> Включить помощника</label>
+				<div class="form-grid">
+					<label class="field">Адрес API<input type="url" bind:value={config.ai_base_url} disabled={isLocked('ai_base_url')} /><small>{lockMessage('ai_base_url')}</small></label>
+					<label class="field">Модель<input list="assistant-models" bind:value={config.ai_model} disabled={isLocked('ai_model')} /><small>{lockMessage('ai_model')}</small></label>
+					<datalist id="assistant-models">{#each models as name}<option value={name}></option>{/each}</datalist>
+					<label class="field">Ключ API<input type="password" autocomplete="new-password" bind:value={apiKey} disabled={isLocked('api_key') || clearApiKey} placeholder={snapshot.api_key_configured ? 'Ключ сохранён' : 'Введи ключ'} /><small>{lockMessage('api_key') || snapshot.api_key_error}</small></label>
+					{#if snapshot.api_key_configured && !isLocked('api_key')}
+						<label class="toggle"><input type="checkbox" bind:checked={clearApiKey} onchange={()=> apiKey = ''} /> Удалить сохранённый ключ</label>
+					{/if}
+					<label class="field">Тайм-аут, с<input type="number" min="5" max="180" bind:value={config.ai_timeout_seconds} /></label>
+					<label class="field">Максимум токенов ответа<input type="number" min="256" max="16384" bind:value={config.ai_max_tokens} /></label>
+					<label class="field">Температура<input type="number" min="0" max="2" step="0.1" value={config.ai_temperature ?? ''} onchange={event => {
+						if (config) config.ai_temperature = event.currentTarget.value === '' ? null : event.currentTarget.valueAsNumber;
+					}} /></label>
+					<label class="field">Параметр лимита<select bind:value={config.ai_token_limit_parameter}><option>max_tokens</option><option>max_completion_tokens</option></select></label>
+				</div>
+				<label class="toggle"><input type="checkbox" bind:checked={config.ai_tools_enabled} /> Разрешить инструменты</label>
+				<label class="field">Системные инструкции<textarea rows="5" maxlength="8000" bind:value={config.ai_system_prompt}></textarea></label>
+				<div class="actions">
+					<button type="button" disabled={dirty || syncBusy} onclick={()=>probe(true)}>Получить список моделей</button>
+					<button type="button" disabled={dirty || syncBusy} onclick={()=>probe(false)}>Тестовый запрос</button>
+				</div>
+				{#if providerNotice}<div class="notice info" role="status">{providerNotice}</div>{/if}
+			</section>
 		{:else if activeTab === 'content'}
 			<div class="panel">
 				<div class="section-title"><h3>Контент задач</h3><p>Путь к репозиторию и ручная синхронизация его содержимого.</p></div>
@@ -320,11 +383,21 @@
 			<div class="subsection">
 				<div><h4>Синхронизация</h4><p class="muted">Запускается по сохранённому пути и недоступна, пока форма изменена.</p></div>
 				<div class="actions">
-					<button type="button" onclick={() => void runSync()} disabled={dirty || syncBusy || !snapshot.config.content_path}>{syncBusy ? 'Синхронизирую…' : 'Синхронизировать сейчас'}</button>
+					<button type="button" onclick={previewSync} disabled={dirty || syncBusy || !snapshot.config.content_path}>Проверить изменения</button>
+					<button type="button" onclick={() => void runSync()} disabled={dirty || syncBusy || !preview || !!preview.sync.errors}>Применить синхронизацию</button>
 					<button type="button" onclick={() => void showLogs()}>{logsOpen ? 'Скрыть журнал' : 'Журнал синхронизации'}</button>
 				</div>
 			</div>
 			{#if dirty}<p class="muted">Сначала сохрани изменения, чтобы синхронизация использовала новый путь.</p>{/if}
+			{#if preview}
+				<div class="result-card" role="status">
+					<strong>Предпросмотр импорта</strong>
+					<span>Новых задач — {preview.sync.added} · обновлений — {preview.sync.updated} · удаляемых уроков — {preview.sync.lessons_deleted} · устаревающих результатов — {preview.stale_delta}</span>
+					{#if preview.changed.length}<details><summary>Изменённые задачи</summary>{preview.changed.map(row => row.id+' v'+row.version).join(', ')}</details>{/if}
+					{#if preview.missing.length}<p>Файлы отсутствуют, записи остались в каталоге — {preview.missing.join(', ')}</p>{/if}
+					{#if preview.sync.errors}<pre>{preview.sync.error_details}</pre>{/if}
+				</div>
+			{/if}
 			{#if syncError}<p class="inline-error" role="alert">{syncError}</p>{/if}
 			{#if syncResult}<div class="result-card" role="status"><strong>Синхронизация завершена</strong><span>Добавлено: {syncResult.added} · обновлено: {syncResult.updated} · пропущено: {syncResult.skipped} · ошибок: {syncResult.errors}</span></div>{/if}
 			{#if logsOpen}
@@ -397,7 +470,7 @@
 	.notice pre { max-height: 240px; overflow: auto; white-space: pre-wrap; font-size: 12px; color: var(--foreground); }
 	.actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 	.dirty-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; border-color: #5b4621; }
-	.dirty-bar > span { font-size: 13px; color: var(--warning); }
+	.dirty-bar summary { font-size: 13px; color: var(--warning); }
 	.primary { border-color: var(--primary); color: var(--primary-foreground); background: var(--primary); }
 	.subsection { display: flex; justify-content: space-between; align-items: center; gap: 20px; padding-top: 24px; border-top: 1px solid var(--border); }
 	.subsection > div:first-child { display: grid; gap: 3px; }

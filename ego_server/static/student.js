@@ -22,7 +22,7 @@
     token: localStorage.getItem('ego_student_token'), user: null, providers: null,
     tasks: [], progress: [], understanding: [], evidenceByTask: new Map(),
     evidenceAvailable: false, account: null, lessons: [], lessonDetails: new Map(),
-    projects: [], projectById: new Map(),
+    projects: [], projectById: new Map(), courseId: '',
     breakdowns: new Map(), breakdownPending: new Set(),
     extension: null, registering: false, epoch: 0, taskEpoch: 0,
     catalogLoaded: false, catalogLoading: false, vibe: null,
@@ -211,7 +211,8 @@
   });
 
   function progressFor(task) {
-    return state.progress.find((row) => row.task_id === task.id && row.version === task.version) || null;
+    return state.progress.find((row) => row.task_id === task.id
+      && (row.effective_version === undefined ? row.version : row.effective_version) === task.version) || null;
   }
 
   function stateOf(task) {
@@ -536,8 +537,9 @@
     title.append(h('h1', '', 'Мой прогресс'));
     fragment.append(title);
 
+    const visible = courseTasks();
     const grid = h('div', 'today-grid');
-    const next = L.pickNextTask(state.tasks, stateOf);
+    const next = L.pickNextTask(visible, stateOf);
     const nextCard = h('section', 'next-card card');
     if (next) {
       const nextState = stateOf(next);
@@ -555,12 +557,12 @@
       append(actions, read, open);
       append(nextCard, top, copy, actions);
     } else {
-      nextCard.append(h('h2', '', state.tasks.length ? 'Все задачи зачтены' : 'Задания пока не добавлены'));
+      nextCard.append(h('h2', '', visible.length ? 'Все задачи зачтены' : 'Задания пока не добавлены'));
     }
 
-    const projects = groupCatalog().projects;
+    const projects = groupCatalog(visible).projects;
     const passed = projects.reduce((sum, project) => sum + project.passed, 0);
-    const total = state.tasks.length;
+    const total = visible.length;
     const overall = h('section', 'overall-card card');
     append(overall, h('h2', '', 'Общий прогресс'), h('p', 'overall-number', `${passed} из ${total}`),
       h('p', 'overall-caption', 'Зачтено задач'), progressBar(passed, total, 'Доля зачтённых задач'));
@@ -1055,13 +1057,17 @@
     return link;
   }
 
+  function courseTasks() {
+    return state.courseId ? state.tasks.filter(task => projectRow(task.project_id)?.course_id === state.courseId) : state.tasks;
+  }
+
   function drawSidebarCatalog() {
     const container = $('sidebar-catalog');
     const route = readRoute();
     const query = state.course.query.trim().toLocaleLowerCase('ru');
-    const tasks = state.tasks.filter((task) => !query || `${task.id} ${task.task_id || ''} ${task.title || ''}`.toLocaleLowerCase('ru').includes(query));
-    const hasMatchingLesson = (folder, folderTasks) => lessonsForFolder(folder, folderTasks).length > 0;
-    if (!tasks.length && !state.lessons.some((lesson) => `${lesson.id} ${lesson.title}`.toLocaleLowerCase('ru').includes(query))) {
+    const tasks = courseTasks().filter((task) => !query || `${task.id} ${task.task_id || ''} ${task.title || ''}`.toLocaleLowerCase('ru').includes(query));
+    const availableLessons = state.lessons.filter(lesson => !state.courseId || projectRow(lesson.project_id)?.course_id === state.courseId);
+    if (!tasks.length && !availableLessons.some((lesson) => `${lesson.id} ${lesson.title}`.toLocaleLowerCase('ru').includes(query))) {
       container.replaceChildren(h('p', 'sidebar-empty', 'Ничего не нашлось. Попробуй другое название.'));
       return;
     }
@@ -1089,7 +1095,7 @@
       if (projectSection.querySelector('.sidebar-folder')) fragment.append(projectSection);
     }
     if (!fragment.childNodes.length) {
-      const matchingLessons = state.lessons.filter((lesson) => `${lesson.id} ${lesson.title}`.toLocaleLowerCase('ru').includes(query));
+      const matchingLessons = availableLessons.filter((lesson) => `${lesson.id} ${lesson.title}`.toLocaleLowerCase('ru').includes(query));
       const section = h('section', 'sidebar-project');
       section.append(h('h3', 'sidebar-project-name', 'Теория'));
       for (const lesson of matchingLessons) section.append(sidebarLessonLink(lesson, route));
@@ -1099,8 +1105,15 @@
   }
 
   function renderSidebar() {
-    const passed = state.tasks.filter((task) => stateOf(task) === 'passed').length;
-    const total = state.tasks.length;
+    const courses = new Map(state.projects.filter(p => p.course_id).map(p => [p.course_id,p.course_name]));
+    const select = $('course-picker');
+    select.replaceChildren(new Option('Все курсы', ''));
+    for (const [id, name] of courses) select.append(new Option(name, id));
+    select.hidden = courses.size < 2;
+    select.value = state.courseId;
+    const visible = courseTasks();
+    const passed = visible.filter((task) => stateOf(task) === 'passed').length;
+    const total = visible.length;
     const progress = $('sidebar-progress');
     const head = h('div', 'sidebar-progress-head');
     append(head, h('span', '', 'Пройдено'), h('strong', '', `${passed} из ${total}`));
@@ -1125,6 +1138,10 @@
     const metaLine = h('div', 'reader-meta');
     append(metaLine, h('span', '', `${meta.id} · версия ${meta.version}`), statusBadge(meta));
     copy.append(metaLine);
+    const progress = progressFor(meta);
+    if (progress?.review_comment) {
+      copy.append(h('p', 'project-recommendation', `Комментарий наставника. ${progress.review_comment}`));
+    }
     const open = h('a', 'button button-primary reader-vscode', stateOf(meta) === 'defense' ? 'Защитить в VS Code ↗' : 'Открыть в VS Code ↗');
     open.href = vscodeUrl(meta.id);
     append(header, copy, open);
@@ -1223,7 +1240,7 @@
     $('admin-panel-link').classList.add('hidden');
     state.evidenceByTask = new Map(); state.evidenceAvailable = false; state.account = null;
     state.lessons = []; state.lessonDetails = new Map(); state.taskEpoch++;
-    state.projects = []; state.projectById = new Map();
+    state.projects = []; state.projectById = new Map(); state.courseId = '';
     state.breakdowns = new Map(); state.breakdownPending = new Set();
     state.catalogLoaded = false; state.catalogLoading = false;
     state.course = { query: '', openOnly: false, defenseOnly: false };
@@ -1384,6 +1401,12 @@
     $('sidebar-toggle').focus({ preventScroll: true });
   });
   $('sidebar-backdrop').addEventListener('click', () => setSidebarOpen(false));
+  $('course-picker').addEventListener('change', event => {
+    state.courseId = event.target.value;
+    state.course.query = '';
+    if (readRoute().view === 'today') renderRoute();
+    else navigate(viewUrl('today'));
+  });
   $('sidebar-search').addEventListener('input', (event) => {
     state.course.query = event.target.value;
     drawSidebarCatalog();

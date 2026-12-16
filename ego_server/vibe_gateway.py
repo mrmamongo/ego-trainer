@@ -1,6 +1,7 @@
 """Bifrost's management API for Cogito-owned virtual keys."""
 
 from base64 import b64encode
+from datetime import datetime
 from hashlib import sha256
 from urllib.parse import quote
 
@@ -25,6 +26,7 @@ class KeyRateLimit(BaseModel):
     token_current_usage: int | None = None
     token_max_limit: int | None = None
     token_reset_duration: str | None = None
+    token_last_reset: datetime | None = None
     request_max_limit: int | None = None
     request_reset_duration: str | None = None
 
@@ -74,6 +76,15 @@ def open_management_client(config: VibeSettings) -> httpx.Client:
     )
 
 
+def revoke_student_key(pilot: VibeSettings, student_id: str) -> None:
+    """Deactivate an existing virtual key without provisioning one for an unserved student."""
+    with open_management_client(pilot) as client:
+        keys = StudentKeys(client, pilot, student_id)
+        key = keys.save_access(enabled=False, token_limit=None, providers={})
+    if key is not None and key.is_active:
+        raise GatewayError("Virtual key was not disabled")
+
+
 class StudentKeys:
     def __init__(self, client: httpx.Client, config: VibeSettings, student_id: str) -> None:
         self.client = client
@@ -111,6 +122,7 @@ class StudentKeys:
 
     def _access_fields(
         self, token_limit: int, providers: dict[str, VibeProvider], key: VirtualKey | None = None,
+        *, window_hours: int | None = None,
     ) -> dict:
         existing = {item.provider: item for item in (key.provider_configs or [])} if key else {}
         provider_configs = []
@@ -123,6 +135,8 @@ class StudentKeys:
             provider_configs.append(item)
         rate = key.rate_limit if key else None
         duration = rate.token_reset_duration if rate else None
+        if window_hours is not None:
+            duration = f"{window_hours}h"
         request_limits = rate.model_dump(
             include={"request_max_limit", "request_reset_duration"}, exclude_none=True,
         ) if rate else {}
@@ -157,6 +171,7 @@ class StudentKeys:
 
     def save_access(
         self, *, enabled: bool, token_limit: int | None, providers: dict[str, VibeProvider],
+        window_hours: int | None = None,
     ) -> VirtualKey | None:
         key = self.find()
         if key is None:
@@ -166,7 +181,7 @@ class StudentKeys:
             try:
                 return self._create({
                     "is_active": enabled,
-                    **self._access_fields(token_limit, providers),
+                    **self._access_fields(token_limit, providers, window_hours=window_hours),
                 })
             except _DuplicateKey:
                 key = self.find()
@@ -177,10 +192,21 @@ class StudentKeys:
         if enabled:
             if token_limit is None:
                 raise GatewayError("Token limit is required")
-            fields.update(self._access_fields(token_limit, providers, key))
+            fields.update(self._access_fields(token_limit, providers, key, window_hours=window_hours))
         # Keep the existing key and accounting window. A disable changes only its active flag.
         result = self._request("PUT", f"{_KEYS}/{quote(key.id, safe='')}", json=fields)
-        return self._owned(result.get("virtual_key"))
+        updated = self._owned(result.get("virtual_key"))
+        if updated.id != key.id or updated.is_active != enabled:
+            raise GatewayError("Virtual key update was not confirmed")
+        return updated
+
+    def rotate(self, key: VirtualKey) -> VirtualKey:
+        """Invalidate the copied value in-place while keeping the accounting record."""
+        self._request("POST", f"{_KEYS}/{quote(key.id, safe='')}/rotate")
+        current = self.find()
+        if current is None or current.id != key.id or current.is_active != key.is_active:
+            raise GatewayError("Virtual key rotation was not confirmed")
+        return current
 
     def _get(self, key_id: str) -> VirtualKey:
         result = self._request("GET", f"{_KEYS}/{quote(key_id, safe='')}")

@@ -22,6 +22,9 @@ class BifrostMock:
     def handle(self, request):
         if self.failed:
             return httpx.Response(500, json={"error": "private provider details"})
+        if request.method == "POST" and request.url.path.endswith("/rotate"):
+            self.key["value"] = "sk-bf-test-rotated"
+            return httpx.Response(200, json={"virtual_key": self.key})
         if request.method == "POST":
             body = json.loads(request.content)
             self.created += 1
@@ -175,6 +178,30 @@ def test_admin_can_revoke_an_env_grant_before_key_issuance(pilot):
     assert client.put(path, headers=_auth("admin"), json={"enabled": False}).status_code == 200
     assert gateway.created == 1 and gateway.key["is_active"] is False
     assert client.post("/vibe/key", headers=_auth("approved")).status_code == 403
+
+
+def test_key_rotation_and_revocation_preserve_usage_and_custom_window(pilot):
+    client, gateway = pilot
+    path = "/admin/vibe/students/other"
+    admin, student = _auth("admin"), _auth("other")
+    grant = {"enabled": True, "models": ["mock/mock-small"], "token_limit": 240, "window_hours": 48}
+    assert client.put(path + "/access", headers=admin, json=grant).status_code == 200
+    gateway.key["rate_limit"].update(token_current_usage=34, token_last_reset="2026-03-01T10:00:00Z")
+    assert client.post(path + "/key/rotate", headers=student).status_code == 403
+    rotated = client.post(path + "/key/rotate", headers=admin)
+    assert rotated.status_code == 200 and "sk-bf-" not in rotated.text
+    assert rotated.json()["window"] == "48h"
+    assert rotated.json()["reset_at"] == "2026-03-03T10:00:00Z"
+    assert rotated.json()["tokens_used"] == 34
+    assert client.post("/vibe/key", headers=student).json()["api_key"] == "sk-bf-test-rotated"
+    response = client.post(path + "/key/revoke", headers=admin)
+    assert response.status_code == 200 and not response.json()["enabled"]
+    assert client.post("/vibe/key", headers=student).status_code == 403
+    assert gateway.created == 1
+    gateway.key["value"] = "sk-bf-pre-suspension"
+    assert client.put(path + "/access", headers=admin, json=grant).status_code == 200
+    assert client.post("/vibe/key", headers=student).json()["api_key"] == "sk-bf-test-rotated"
+    assert gateway.key["rate_limit"]["token_current_usage"] == 34
 
 
 def test_agent_behavior_is_private_and_available_without_bifrost(pilot, monkeypatch):

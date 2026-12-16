@@ -135,6 +135,34 @@ def test_panel_reuses_forgejo_admin_session_and_checks_current_role(setup):
     assert client.get("/auth/panel-session", headers=forgejo_headers).status_code == 403
 
 
+def test_admin_relinks_only_after_verified_login_and_revokes_old_sessions(setup):
+    client, settings, profile, _ = setup
+    settings.local_auth_enabled = False
+    user = finish(client, *begin(client))
+    execute(lambda conn: conn.execute(
+        "INSERT INTO students VALUES ('operator','owner','admin','',datetime('now'),NULL)"
+    ))
+    admin = auth.create_token(user_id="operator", username="owner", role="admin")
+    headers = {"Authorization": f"Bearer {admin}"}
+    old = {"Authorization": "Bearer " + user["access_token"]}
+    url = f"/admin/users/{user['user_id']}/forgejo"
+    body = {"username": "new-alice", "reason": "Смена учётной записи"}
+    pending = client.post(url, headers=headers, json=body)
+    assert pending.status_code == 200
+    assert client.get("/auth/me", headers=old).status_code == 200
+    assert client.post(url, headers=headers, json=body).status_code == 409
+    cancel = client.delete(f"{url}/approvals/{pending.json()['id']}", headers=headers)
+    assert cancel.status_code == 204
+    assert client.post(url, headers=headers, json=body).status_code == 200
+    assert client.post(url + "/unlink", headers=headers, json={"reason": "test"}).status_code == 409
+    profile.update(sub="77", preferred_username="new-alice")
+    restored = finish(client, *begin(client))
+    assert restored["user_id"] == user["user_id"] and restored["username"] == "alice"
+    assert client.get("/auth/me", headers=old).status_code == 401
+    new = {"Authorization": "Bearer " + restored["access_token"]}
+    assert client.get("/auth/me", headers=new).status_code == 200
+
+
 def test_login_student_token_and_no_provider_credentials_persisted(setup):
     client, settings, _, calls = setup
     settings.local_auth_enabled = False

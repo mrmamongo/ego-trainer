@@ -22,6 +22,7 @@ from ego_server.docs_mcp import router as docs_mcp_router
 from ego_server.routers import ai as ai_router
 from ego_server.routers import admin as admin_router
 from ego_server.routers import (
+    accounts,
     admin_assistant,
     admin_settings,
     auth,
@@ -30,10 +31,13 @@ from ego_server.routers import (
     editor_auth,
     extension,
     forgejo_auth,
+    learning,
     lessons,
     model_registry,
+    operations,
     progress,
     projects,
+    reviews,
     run as run_router,
     tasks,
     vibe,
@@ -95,6 +99,10 @@ app.include_router(model_registry.router, prefix="/admin/model-registry", tags=[
 app.include_router(vibe_inference.router, prefix=VIBE_INFERENCE_PREFIX, tags=["vibe"])
 app.include_router(ai_router.admin_router, prefix="/admin/ai", tags=["ai-admin"])
 app.include_router(admin_router.router, prefix="/admin", tags=["admin"])
+app.include_router(accounts.router, prefix="/admin", tags=["accounts"])
+app.include_router(reviews.router, prefix="/admin", tags=["reviews"])
+app.include_router(learning.router, prefix="/admin", tags=["learning"])
+app.include_router(operations.router, prefix="/admin", tags=["operations"])
 app.include_router(admin_settings.router, prefix="/admin", tags=["admin-settings"])
 app.include_router(admin_assistant.router, prefix="/admin", tags=["admin-assistant"])
 # Public extension distribution (no auth: needed before a student can log in).

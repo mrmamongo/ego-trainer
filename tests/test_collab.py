@@ -6,7 +6,9 @@ handshake auth/ACL, yjs sync protocol smoke, and snapshot persistence.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
+from contextlib import closing
 import tempfile
 import time
 from pathlib import Path
@@ -136,6 +138,19 @@ def _receive_sync_step2(ws, timeout_s: float = 5.0) -> bytes:
         if step == 1:
             return data
     raise AssertionError("no SYNC_STEP2 reply within timeout")
+
+
+def _expect_closed(ws, code: int):
+    """Wait for a server-initiated close without sending data or blocking CI forever."""
+    async def receive_close():
+        async with asyncio.timeout(5):
+            while True:
+                # The synchronous ws.receive() helper does not expose a timeout.
+                message = await ws._send_rx.receive()
+                if message["type"] == "websocket.close":
+                    return message["code"]
+
+    assert ws.portal.call(receive_close) == code
 
 
 def _local_text(update: bytes) -> str:
@@ -528,6 +543,113 @@ def test_share_room_ws_accepted_then_rejected_after_close(client: TestClient):
     with pytest.raises(Exception):  # noqa: BLE001 — любое закрытие/дисконнект
         with client.websocket_connect(f"/collab/ws/{ws_room}?token={student}"):
             pass
+
+
+def test_admin_share_room_renewal_and_versions(client: TestClient):
+    admin = _auth(_role_token(client, "room_admin", "admin"))
+    assert client.post("/collab/share", headers=admin, json={
+        "task_id": "F2", "expires_at": "2000-01-01T00:00:00Z",
+    }).status_code == 422
+    room_id = client.post("/collab/share", headers=admin, json={"task_id":"F2"}).json()["room_id"]
+    room = f"share:{room_id}:main"
+    for content in ("original", "edit"):
+        assert client.post(f"/collab/rooms/{room}/reset", headers=admin, json={"content":content}).is_success
+    rooms = client.get("/admin/rooms",headers=admin).json()
+    version = rooms[0]["history"][0]["id"]
+    assert client.post(f"/admin/rooms/{room_id}/restore/{version}", headers=admin).is_success
+    new = client.post(f"/admin/rooms/{room_id}/renew",headers=admin).json()["room_id"]
+    assert client.get(f"/collab/rooms/{room}/snapshot",headers=admin).status_code == 404
+    assert client.get(f"/collab/rooms/share:{new}:main/snapshot",headers=admin).json()["text"] == "original"
+
+
+def test_share_close_disconnects_idle_clients_and_protects_owner_snapshot(client):
+    mentor = _auth(_role_token(client, "creator", "mentor"))
+    other = _auth(_role_token(client, "other", "mentor"))
+    admin = _auth(_role_token(client, "operator", "admin"))
+    token = _student_token(client)
+    room_id = client.post("/collab/share", headers=mentor, json={"task_id": "F2"}).json()["room_id"]
+    room = f"share:{room_id}:main"
+    reset = f"/collab/rooms/{room}/reset"
+    assert client.post(reset, headers=mentor, json={"content": "first"}).is_success
+    assert client.post(reset, headers=admin, json={"content": "second"}).is_success
+    assert client.post(reset, headers=other, json={"content": "unauthorized"}).status_code == 403
+    assert client.get("/admin/rooms", headers=other).json() == []
+    version = client.get("/admin/rooms", headers=mentor).json()[0]["history"][0]["id"]
+    with (
+        client.websocket_connect(f"/collab/ws/{room}?token={token}") as first,
+        client.websocket_connect(f"/collab/ws/share:{room_id}:notes?token={token}") as second,
+    ):
+        first.send_bytes(_SYNC_STEP1_EMPTY)
+        assert _local_text(_receive_sync_step2(first)) == "second"
+        second.receive_bytes()
+        assert client.get("/admin/rooms", headers=mentor).json()[0]["connections"] == 2
+        assert client.post(f"/admin/rooms/{room_id}/renew", headers=admin).status_code == 409
+        assert client.post(f"/admin/rooms/{room_id}/restore/{version}", headers=admin).status_code == 409
+        assert client.post(f"/collab/share/{room_id}/close", headers=mentor).is_success
+        _expect_closed(first, 4404)
+        _expect_closed(second, 4404)
+        assert client.get("/admin/rooms", headers=admin).json()[0]["connections"] == 0
+    assert client.post(reset, headers=mentor, json={"content": "closed"}).status_code == 404
+    new = client.post(f"/admin/rooms/{room_id}/renew", headers=mentor).json()["room_id"]
+    assert client.get(f"/collab/rooms/share:{new}:main/snapshot", headers=mentor).json()["text"] == "second"
+
+
+def test_share_expiry_disconnects_an_idle_client_and_hides_snapshot(client):
+    from ego_server.db import get_connection
+
+    admin = _auth(_role_token(client, "expiry_admin", "admin"))
+    token = _student_token(client)
+    room_id = client.post("/collab/share", headers=admin, json={"task_id": "F2"}).json()["room_id"]
+    room = f"share:{room_id}:main"
+    with client.websocket_connect(f"/collab/ws/{room}?token={token}") as ws:
+        ws.receive_bytes()
+        with closing(get_connection()) as conn, conn:
+            conn.execute("INSERT INTO collab_expiry VALUES (?,?)", (room_id, "2000-01-01T00:00:00+00:00"))
+        _expect_closed(ws, 4404)
+    assert client.get(f"/collab/share/{room_id}", headers=_auth(token)).status_code == 404
+    assert client.get(f"/collab/rooms/{room}/snapshot", headers=_auth(token)).status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("action", "code"),
+    [("revoke", 4401), ("block", 4401), ("expire", 4401), ("course", 4404), ("role", 4403)],
+)
+def test_active_socket_loses_authorization(client, action, code):
+    from ego_server.auth import decode_token
+    from ego_server.db import get_connection
+
+    admin = _auth(_role_token(client, "operator", "admin"))
+    if action == "role":
+        token = _role_token(client, "teacher", "mentor")
+        room = "studio:F2:markdown"
+    else:
+        token = _student_token(client)
+        room = "pair:F2:main"
+    claims = decode_token(token)
+    url = f"/admin/users/{claims['sub']}"
+    with client.websocket_connect(f"/collab/ws/{room}?token={token}") as ws:
+        ws.receive_bytes()
+        if action == "revoke":
+            response = client.post(f"{url}/sessions/{claims['sid']}/revoke", headers=admin,
+                                   json={"reason": "Проверка отзыва"})
+            assert response.is_success
+        elif action == "block":
+            response = client.put(f"{url}/status", headers=admin,
+                                  json={"status": "blocked", "reason": "Проверка блокировки"})
+            assert response.is_success
+        else:
+            with closing(get_connection()) as conn, conn:
+                if action == "expire":
+                    conn.execute("UPDATE account_sessions SET expires_at=0 WHERE id=?", (claims["sid"],))
+                elif action == "course":
+                    conn.execute("UPDATE courses SET restricted=1 WHERE id='manual'")
+                else:
+                    conn.execute("UPDATE students SET role='student' WHERE id=?", (claims["sub"],))
+        _expect_closed(ws, code)
+    with pytest.raises(WebSocketDisconnect) as denied:
+        with client.websocket_connect(f"/collab/ws/{room}?token={token}"):
+            pass
+    assert denied.value.code == code
 
 
 def test_share_room_id_grammar():

@@ -17,6 +17,8 @@ import httpx
 from fastapi import HTTPException
 
 from ego_server import config
+from ego_server.accounts import ensure_active, revoke_sessions, suspend_key
+from ego_server.admin_audit import audit
 from ego_server.auth import generate_user_id
 from ego_server.service_settings import load_settings
 
@@ -143,11 +145,11 @@ def resolve_user(db: sqlite3.Connection, issuer: str, subject: str, name: str) -
             user_id = approval["user_id"]
             if db.execute("SELECT 1 FROM students WHERE id=?", (user_id,)).fetchone() is None:
                 raise HTTPException(status_code=409, detail="Approved local account no longer exists")
-            if db.execute(
-                "SELECT 1 FROM external_identities WHERE issuer=? AND user_id=?",
-                (issuer, user_id),
-            ).fetchone():
-                raise HTTPException(status_code=409, detail="Local account already has a Forgejo identity")
+            request = db.execute(
+                "SELECT * FROM account_forgejo_requests WHERE approval_id=?", (approval["id"],)
+            ).fetchone()
+            if request and ensure_active(db, request["approved_by"])["role"] != "admin":
+                raise HTTPException(409, "Разрешение на привязку больше не действует")
             changed = db.execute(
                 "UPDATE forgejo_link_approvals SET status='consumed',consumed_at=?,subject=? "
                 "WHERE id=? AND status='pending' AND expires_at>?",
@@ -155,11 +157,29 @@ def resolve_user(db: sqlite3.Connection, issuer: str, subject: str, name: str) -
             ).rowcount
             if changed != 1:
                 raise HTTPException(status_code=409, detail="Forgejo link approval expired or was consumed")
-            db.execute(
-                "INSERT INTO external_identities (issuer,subject,user_id,remote_username,created_at) "
-                "VALUES (?,?,?,?,?)",
-                (issuer, subject, user_id, name, now),
-            )
+            if request and request["previous_subject"]:
+                replaced = db.execute(
+                    "UPDATE external_identities SET subject=?, remote_username=?, created_at=? "
+                    "WHERE issuer=? AND user_id=? AND subject=?",
+                    (subject, name, now, issuer, user_id, request["previous_subject"]),
+                ).rowcount
+                if not replaced:
+                    raise HTTPException(status_code=409, detail="Forgejo identity changed")
+            else:
+                if db.execute(
+                    "SELECT 1 FROM external_identities WHERE issuer=? AND user_id=?", (issuer, user_id)
+                ).fetchone():
+                    raise HTTPException(status_code=409, detail="Local account already has a Forgejo identity")
+                db.execute(
+                    "INSERT INTO external_identities (issuer,subject,user_id,remote_username,created_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (issuer, subject, user_id, name, now),
+                )
+            actor = request["approved_by"] if request else user_id
+            revoke_sessions(db, user_id, actor)
+            suspend_key(db, user_id)
+            audit(db, actor, "Привязка Forgejo", "Пользователь", user_id,
+                  {"issuer": issuer, "subject": subject, "username": name})
         else:
             if not load_settings(db).registration_enabled:
                 raise HTTPException(status_code=403, detail="Registration is disabled")
@@ -176,5 +196,5 @@ def resolve_user(db: sqlite3.Connection, issuer: str, subject: str, name: str) -
                 "VALUES (?,?,?,?,?)",
                 (issuer, subject, user_id, name, now),
             )
-    db.execute("UPDATE students SET last_login_at=? WHERE id=?", (now, user_id))
+    ensure_active(db, user_id)
     return user_id

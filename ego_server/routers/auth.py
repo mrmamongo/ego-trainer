@@ -10,7 +10,8 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, HTTPException, Response, status
 
 from ego_server import config, forgejo
-from ego_server.auth import create_token, generate_user_id, hash_password, verify_password
+from ego_server.accounts import issue_session
+from ego_server.auth import generate_user_id, hash_password, verify_password
 from ego_server.deps import DbDep, TokenDep
 from ego_server.models import LoginRequest, MeResponse, RegisterRequest, TokenResponse
 from ego_server.service_settings import load_settings
@@ -33,13 +34,16 @@ async def login(body: LoginRequest, db: DbDep) -> TokenResponse:
             detail="Invalid username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    token = create_token(
-        user_id=row["id"],
-        username=row["username"],
-        role=row["role"],
-        expires_in_seconds=load_settings(db).session_minutes * 60,
-        auth_method="password",
-    )
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        # A concurrent reset must invalidate the previous password during bcrypt verification.
+        row = db.execute(
+            "SELECT id, username, role FROM students WHERE id=? AND password_hash=?",
+            (row["id"], row["password_hash"]),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(401, "Invalid username or password")
+        token = issue_session(db, row["id"], "password")
     return TokenResponse(
         access_token=token,
         role=row["role"],
@@ -79,14 +83,8 @@ async def register(body: RegisterRequest, db: DbDep) -> TokenResponse:
         "VALUES (?, ?, ?, ?, ?)",
         (user_id, body.username, role, pwd_hash, _now_iso()),
     )
+    token = issue_session(db, user_id, "password")
     db.commit()
-    token = create_token(
-        user_id=user_id,
-        username=body.username,
-        role=role,
-        expires_in_seconds=service_config.session_minutes * 60,
-        auth_method="password",
-    )
     return TokenResponse(
         access_token=token,
         role=role,

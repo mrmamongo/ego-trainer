@@ -108,6 +108,9 @@ export interface ProgressRow {
     student_id: string;
     task_id: string;
     version: string;
+    effective_version?: string | null;
+    credited?: boolean | null;
+    review_status?: string | null;
     status: string;
     attempts: number;
     passed_tests: number;
@@ -524,6 +527,8 @@ export interface Readiness {
 /** One row of GET /projects. */
 export interface ProjectInfo {
     id: string;
+    course_id?: string | null;
+    course_name?: string | null;
     name: string;
     order: number;
     recommended_after: RecommendedAfter | null;

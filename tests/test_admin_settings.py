@@ -212,6 +212,11 @@ def test_provider_key_is_encrypted_at_rest_and_never_returned(
     assert reread.status_code == 200
     assert reread.json()["api_key_configured"] is True
     assert raw_key not in reread.text
+    change = {"ai_base_url": "https://other.invalid/v1"}
+    rejected = _put_settings(client, admin, reread.json(), changes=change)
+    assert rejected.status_code in (400, 422)
+    cleared = _put_settings(client, admin, reread.json(), changes=change, clear_api_key=True)
+    assert cleared.status_code == 200 and not cleared.json()["api_key_configured"]
 
 
 @pytest.mark.parametrize(("mutation", "expected_status"), [("demote", 403), ("delete", 401)])
@@ -315,6 +320,7 @@ def test_check_uses_persisted_timeout(
     )
     monkeypatch.setattr(tasks_router, "_resolve_md_path", lambda _path: task_file)
     monkeypatch.setattr(check_router, "parse_task_file", lambda _path: object())
+    monkeypatch.setattr(check_router, "test_snapshot", lambda _task, _stages, _workspace: None)
 
     def fake_run_check(_task, _code: str, *, timeout: float):
         observed["timeout"] = timeout

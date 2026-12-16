@@ -19,9 +19,10 @@ import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, model_validator
+from starlette.concurrency import run_in_threadpool
 
 from ego_server import config, forgejo
-from ego_server.auth import create_token
+from ego_server.accounts import finish_revocation, issue_session
 from ego_server.deps import DbDep
 from ego_server.models import TokenResponse
 from ego_server.service_settings import load_settings
@@ -212,6 +213,13 @@ async def callback(
             (row["state_hash"],),
         )
         db.commit()
+    if success:
+        pending = db.execute(
+            "SELECT 1 FROM account_key_revocations WHERE user_id=? AND status='pending'",
+            (user_id,),
+        ).fetchone()
+        if pending:
+            await run_in_threadpool(finish_revocation, db, user_id, user_id)
     message = (
         "Вход подтверждён. Вернись в ego-trainer — эту вкладку можно закрыть."
         if success
@@ -308,7 +316,6 @@ async def exchange(body: ExchangeRequest, db: DbDep):
         "DELETE FROM oauth_flows WHERE state_hash=? AND phase='ready' AND expires_at>? RETURNING user_id",
         (row["state_hash"], int(time.time())),
     ).fetchone()
-    db.commit()
     if consumed is None:
         raise HTTPException(status_code=400, detail="Login already consumed or expired")
     user = db.execute(
@@ -316,13 +323,8 @@ async def exchange(body: ExchangeRequest, db: DbDep):
     ).fetchone()
     if user is None:
         raise HTTPException(status_code=401, detail="Account no longer exists")
-    token = create_token(
-        user_id=user["id"],
-        username=user["username"],
-        role=user["role"],
-        expires_in_seconds=load_settings(db).session_minutes * 60,
-        auth_method="forgejo",
-    )
+    token = issue_session(db, user["id"], "forgejo")
+    db.commit()
     return JSONResponse(
         TokenResponse(
             access_token=token, user_id=user["id"], username=user["username"], role=user["role"]

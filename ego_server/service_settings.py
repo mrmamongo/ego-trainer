@@ -9,11 +9,12 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 
 class ConsoleSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    _registry_id: str | None = PrivateAttr(default=None)
 
     service_name: str = Field(default="Ego Trainer", min_length=1, max_length=80)
     registration_enabled: bool = True
@@ -103,7 +104,7 @@ def _record(db: sqlite3.Connection) -> sqlite3.Row | None:
         return None
 
 
-def locked_fields() -> dict[str, str]:
+def locked_fields(db: sqlite3.Connection | None = None) -> dict[str, str]:
     from ego_server import config, content_config
 
     locked = {
@@ -115,10 +116,24 @@ def locked_fields() -> dict[str, str]:
         locked["content_path"] = "EGO_TASKS_REPO_URL"
     if "ai_api_key" in config.settings.model_fields_set:
         locked["api_key"] = "EGO_AI_API_KEY"
+        if config.settings.ai_api_key:
+            locked.setdefault("ai_base_url", "EGO_AI_API_KEY")
+    if db is not None and _registry_model(db):
+        locked.update(dict.fromkeys(("ai_model", "ai_base_url", "api_key"), "Реестр моделей"))
     return locked
 
 
+def _registry_model(db: sqlite3.Connection):
+    from ego_server.model_registry import assigned_model
+
+    if {"ai_model", "ai_base_url", "api_key"} & locked_fields().keys():
+        return None
+    return assigned_model(db, "admin")
+
+
 def load_settings(db: sqlite3.Connection) -> ConsoleSettings:
+    from ego_server.model_registry import OPENCODE_GO_BASE
+
     defaults = _defaults()
     row = _record(db)
     values = defaults.model_dump()
@@ -127,6 +142,9 @@ def load_settings(db: sqlite3.Connection) -> ConsoleSettings:
     for name in locked_fields():
         if name in values:
             values[name] = getattr(defaults, name)
+    if binding := _registry_model(db):
+        values["ai_base_url"] = OPENCODE_GO_BASE + "/v1"
+        values["ai_model"] = binding[1].id
     return ConsoleSettings.model_validate(values)
 
 
@@ -144,9 +162,26 @@ def _cipher():
     return Fernet(base64.urlsafe_b64encode(key))
 
 
-def provider_key(db: sqlite3.Connection) -> str:
+def provider_key(db: sqlite3.Connection, target: ConsoleSettings | None = None) -> str:
     from cryptography.fernet import InvalidToken
-    from ego_server import config
+    from ego_server import config, model_registry
+
+    if binding := _registry_model(db):
+        if target and (
+            target.ai_base_url != model_registry.OPENCODE_GO_BASE + "/v1"
+            or target.ai_model != binding[1].id
+        ):
+            raise ValueError("Назначение модели изменилось. Повтори действие.")
+        if target:
+            target._registry_id = binding[0].credential_id
+        try:
+            return model_registry.assigned_credential(db, binding[0])
+        except model_registry.RegistryError as error:
+            raise ValueError(str(error)) from None
+    if target:
+        current = load_settings(db)
+        if target.ai_base_url != current.ai_base_url or target.ai_model != current.ai_model:
+            raise ValueError("Настройки модели изменились. Повтори действие.")
 
     if "ai_api_key" in config.settings.model_fields_set:
         return config.settings.ai_api_key
@@ -175,7 +210,7 @@ def settings_snapshot(db: sqlite3.Connection) -> dict:
         "config": load_settings(db).model_dump(),
         "api_key_configured": key_set,
         "api_key_error": key_error,
-        "locked_fields": locked_fields(),
+        "locked_fields": locked_fields(db),
         "updated_at": row["updated_at"] if row else None,
         "runtime": {
             "version": __version__,
@@ -193,7 +228,7 @@ def settings_snapshot(db: sqlite3.Connection) -> dict:
 
 def save_settings(db: sqlite3.Connection, update: SettingsUpdate, actor_id: str) -> dict:
     current = load_settings(db)
-    for field, variable in locked_fields().items():
+    for field, variable in locked_fields(db).items():
         if field == "api_key":
             if update.api_key is not None or update.clear_api_key:
                 raise ValueError(f"AI key is managed by {variable}")
@@ -222,14 +257,30 @@ def save_settings(db: sqlite3.Connection, update: SettingsUpdate, actor_id: str)
             key = ""
         elif encrypted is not None:
             key = encrypted
+        elif key and update.config.ai_base_url != current.ai_base_url:
+            raise ValueError("При смене адреса AI укажи новый ключ или удали сохранённый.")
+        saved = update.config.model_dump()
+        if _registry_model(db):
+            # Keep the independent manual URL/model paired with its own encrypted key.
+            previous = json.loads(row["config_json"]) if row else {}
+            for name in ("ai_model", "ai_base_url"):
+                saved[name] = previous.get(name, "")
         db.execute(
             "INSERT INTO service_settings (id, revision, config_json, api_key_encrypted, "
             "updated_at, updated_by) VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
             "revision=excluded.revision, config_json=excluded.config_json, "
             "api_key_encrypted=excluded.api_key_encrypted, updated_at=excluded.updated_at, "
             "updated_by=excluded.updated_by",
-            (revision + 1, update.config.model_dump_json(), key, now, actor_id),
+            (revision + 1, json.dumps(saved), key, now, actor_id),
         )
+        from ego_server.admin_audit import audit
+
+        old = current.model_dump()
+        changes = {k: v for k, v in update.config.model_dump().items() if old[k] != v}
+        audit(db, actor_id, "Настройки сервиса", "Сервис", "settings", {
+            "before": {k: old[k] for k in changes}, "after": changes,
+            "revision": revision + 1, "key_changed": bool(encrypted or update.clear_api_key),
+        })
         db.commit()
     except Exception:
         db.rollback()

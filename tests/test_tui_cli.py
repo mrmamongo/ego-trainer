@@ -80,7 +80,7 @@ def test_start_with_task_arg(capsys, monkeypatch):
 # === list (delegates to ego.cli.list_cmd) ===
 
 
-def test_list_local_with_docs_tasks(capsys, monkeypatch):
+def test_list_local_with_docs_tasks(capsys, monkeypatch, task_files):
     """ego-tui list --local should work like ego list --local."""
     repo_root = Path(__file__).parent.parent
     monkeypatch.chdir(repo_root)
@@ -88,7 +88,7 @@ def test_list_local_with_docs_tasks(capsys, monkeypatch):
     assert rc == 0
     captured = capsys.readouterr()
     assert "F1" in captured.out
-    assert "33" in captured.out  # 33 tasks
+    assert f"{len(task_files)} tasks found in docs/tasks/" in captured.out
 
 
 def test_list_local_no_docs(capsys, tmp_path, monkeypatch):

@@ -119,7 +119,7 @@ def send_message(session_id: str, body: ChatMessage, db: DbDep, user: Admin) -> 
     if not body.content.strip():
         raise HTTPException(422, "Message cannot be blank")
     try:
-        key = provider_key(db)
+        key = provider_key(db, config)
         reply_id = assistant.begin_reply(db, session_id, user["sub"], body.content.strip())
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
@@ -134,7 +134,8 @@ def send_message(session_id: str, body: ChatMessage, db: DbDep, user: Admin) -> 
 @router.post("/settings/ai/test")
 async def test_ai_connection(db: DbDep, user: Admin) -> dict:
     try:
-        return await assistant.test_connection(load_settings(db), provider_key(db))
+        target = load_settings(db)
+        return await assistant.test_connection(target, provider_key(db, target))
     except (ValueError, httpx.HTTPError) as exc:
         message = str(exc) if isinstance(exc, ValueError) else "Cannot connect to AI provider"
         raise HTTPException(400, message) from exc
@@ -143,7 +144,8 @@ async def test_ai_connection(db: DbDep, user: Admin) -> dict:
 @router.get("/settings/ai/models")
 async def ai_models(db: DbDep, user: Admin) -> list[str]:
     try:
-        return await assistant.list_models(load_settings(db), provider_key(db))
+        target = load_settings(db)
+        return await assistant.list_models(target, provider_key(db, target))
     except (ValueError, httpx.HTTPError) as exc:
         message = str(exc) if isinstance(exc, ValueError) else "Cannot connect to AI provider"
         raise HTTPException(400, message) from exc

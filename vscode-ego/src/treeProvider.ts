@@ -98,7 +98,7 @@ export class ProjectItem extends vscode.TreeItem {
         const tasks = `${project.folders.reduce((n, f) => n + f.tasks.length, 0)}`;
         // Unmet recommendation: «рекомендуем после XL-A: 14/21» (never blocks).
         const readiness = readinessLine(info);
-        this.description = readiness ? `${tasks} · ${readiness}` : tasks;
+        this.description = [info?.course_name, tasks, readiness].filter(Boolean).join(' · ');
         const tooltip = recommendationTooltip(info);
         if (tooltip) this.tooltip = tooltip;
         this.contextValue = 'project';

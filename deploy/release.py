@@ -1374,6 +1374,27 @@ class Release:
         self.cleanup()
 
 
+def record_release(cfg: Config, state: str) -> None:
+    """Write a non-secret summary for versions with an operations dashboard."""
+    if not cfg.live_db.is_file():
+        return
+    try:
+        with closing(sqlite3.connect(cfg.live_db, timeout=2.0)) as conn, conn:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deployment_events'"
+            ).fetchone():
+                return
+            version = vsix_metadata(cfg.publish_vsix)["version"] if cfg.publish_vsix else None
+            conn.execute(
+                "INSERT INTO deployment_events(name,previous_image,image,projects,vsix,state) "
+                "VALUES (?,?,?,?,?,?)",
+                (cfg.name, cfg.expect_current, cfg.new_image, json.dumps(sorted(cfg.content)),
+                 version, state),
+            )
+    except (sqlite3.Error, ReleaseError, OSError):
+        print("Release status could not be recorded in the admin panel", file=sys.stderr)
+
+
 def run_release(
     config: Config,
     *,
@@ -1406,20 +1427,29 @@ def run_release(
         print(f"ABORT: cannot create {cfg.lock_path}: {exc}", file=sys.stderr)
         return EXIT_ABORT
     release = Release(cfg, run=run, fetch=fetch, getuid=getuid)
+    final_state = "interrupted"
     try:
         cfg.release_dir.mkdir(parents=True, exist_ok=True)
+        record_release(cfg, "running")
         release.execute()
+        final_state = "published"
         release.cleanup()
         print("\nDEPLOY OK")
         return EXIT_OK
     except ReleaseError as exc:
+        final_state = "rolled_back" if exc.rolled_back else "failed"
         print(f"\nABORT: {exc}", file=sys.stderr)
         return EXIT_ABORT
     except CommandFailed as exc:
+        if final_state != "published":
+            final_state = "failed"
         print(f"\nABORT: {exc}", file=sys.stderr)
         return EXIT_ABORT
     finally:
-        release_lock(cfg.lock_path, lock_fd)
+        try:
+            record_release(cfg, final_state)
+        finally:
+            release_lock(cfg.lock_path, lock_fd)
 
 
 # ---------------------------------------------------------------------------

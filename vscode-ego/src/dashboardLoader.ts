@@ -304,7 +304,8 @@ export function buildBreakdownCard(
  * endpoint; those sections are then hidden by the webview.
  */
 export function buildCabinet(input: CabinetInputs): CabinetBuild {
-    const { tasks, progress, evidence, account, mode } = input;    const progressByTask = new Map(progress.map((p) => [p.task_id, p]));
+    const { tasks, progress, evidence, account, mode } = input;
+    const progressByTask = new Map(progress.filter(p => p.effective_version !== null).map(p => [p.task_id, p]));
     const latestEvidence = evidence ? newestEvidenceByTask(evidence) : null;
     // Defense gating needs both the server flag and the evidence list; without
     // them a passed solution stays «passed» instead of «ждёт защиты».
@@ -454,7 +455,7 @@ async function loadServer(api: EgoApi): Promise<DashboardData> {
         const { cabinet, states } = buildCabinet({
             tasks, progress, evidence, account, mode: 'server', projectInfo, breakdown,
         });
-        const progressMap = new Map(progress.map((p) => [p.task_id, p]));
+        const progressMap = new Map(progress.filter(p => p.effective_version !== null).map(p => [p.task_id, p]));
         const rows: DashboardRow[] = tasks.map((t) => {
             const p = progressMap.get(t.id);
             return {
@@ -463,7 +464,7 @@ async function loadServer(api: EgoApi): Promise<DashboardData> {
                 block: t.block,
                 slug: t.slug,
                 version: t.version,
-                stale: p !== undefined && p.version !== t.version,
+                stale: p !== undefined && (p.effective_version ?? p.version) !== t.version,
                 status: p?.status || 'new',
                 passed_tests: p?.passed_tests ?? 0,
                 total_tests: p?.total_tests ?? 0,

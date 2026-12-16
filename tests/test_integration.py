@@ -1,4 +1,4 @@
-"""Integration tests — end-to-end flows on the 33 existing .md tasks.
+"""Integration tests — end-to-end flows on the original exercises and project catalogs.
 
 Complements unit tests in test_parser/test_runner/test_checker by exercising
 multi-module flows: parser → models → JSON → models, parser → runner → exec,
@@ -23,14 +23,20 @@ from ego.runner import parse_return_value, run_code, run_function
 
 @pytest.fixture
 def parsed_tasks(task_files) -> list[Task]:
-    """Parse all 33 .md files into Task objects."""
+    """Parse standalone exercises across all courses."""
     return [parse_task_file(p) for p in task_files]
+
+
+@pytest.fixture
+def legacy_tasks(parsed_tasks, tasks_dir):
+    """The original eight blocks are directly under docs/tasks."""
+    return [task for task in parsed_tasks if task.md_path.parent.parent == tasks_dir]
 
 
 # === Roundtrip: parser → models → JSON → models ===
 
 
-def test_all_33_serialize_deserialize_roundtrip(parsed_tasks):
+def test_all_serialize_deserialize_roundtrip(parsed_tasks):
     """Every parsed Task should survive JSON roundtrip."""
     for task in parsed_tasks:
         j = task.model_dump_json()
@@ -48,7 +54,7 @@ def test_all_33_serialize_deserialize_roundtrip(parsed_tasks):
         assert str(t2.md_path) == str(task.md_path)
 
 
-def test_all_33_json_is_valid_json(parsed_tasks):
+def test_all_json_is_valid_json(parsed_tasks):
     """model_dump_json should produce valid JSON."""
     for task in parsed_tasks:
         j = task.model_dump_json()
@@ -61,7 +67,7 @@ def test_all_33_json_is_valid_json(parsed_tasks):
 # === Parser → runner → exec reference ===
 
 
-def test_all_33_reference_solutions_compile(parsed_tasks):
+def test_all_reference_solutions_compile(parsed_tasks):
     """Every reference solution should be syntactically valid Python."""
     for task in parsed_tasks:
         try:
@@ -70,7 +76,7 @@ def test_all_33_reference_solutions_compile(parsed_tasks):
             pytest.fail(f"Reference solution for {task.id} has syntax error: {e}")
 
 
-def test_all_33_stub_compiles(parsed_tasks):
+def test_all_stub_compiles(parsed_tasks):
     """Every generated stub should be syntactically valid Python."""
     for task in parsed_tasks:
         try:
@@ -79,15 +85,22 @@ def test_all_33_stub_compiles(parsed_tasks):
             pytest.fail(f"Stub for {task.id} has syntax error: {e}")
 
 
-def test_all_33_stubs_have_pass(parsed_tasks):
-    """Every stub should contain `pass` (the placeholder body)."""
+def test_stubs_match_starter_or_use_generated_placeholder(parsed_tasks):
     for task in parsed_tasks:
-        assert "pass" in task.stub_py, f"Stub for {task.id} missing 'pass'"
+        starter = task.md_path.with_suffix(".student.py")
+        if starter.is_file():
+            assert task.stub_py == starter.read_text(encoding="utf-8")
+        else:
+            assert "pass" in task.stub_py, f"Stub for {task.id} missing 'pass'"
 
 
-def test_all_33_stubs_exclude_solution_body(parsed_tasks):
+def test_all_stubs_exclude_solution_body(parsed_tasks):
     """Stubs should NOT contain the actual reference implementation body."""
     for task in parsed_tasks:
+        # Debugging exercises deliberately share helpers with the reference.
+        if task.md_path.with_suffix(".student.py").is_file():
+            assert ast.dump(ast.parse(task.stub_py)) != ast.dump(ast.parse(task.solution_py)), task.id
+            continue
         sol_lines = [
             line.strip()
             for line in task.solution_py.splitlines()
@@ -103,7 +116,7 @@ def test_all_33_stubs_exclude_solution_body(parsed_tasks):
             )
 
 
-def test_all_33_reference_can_be_run_via_runner(parsed_tasks):
+def test_all_reference_can_be_run_via_runner(parsed_tasks):
     """Every reference solution should execute (import) without error via runner."""
     for task in parsed_tasks:
         result = run_code(task.solution_py, timeout=3.0)
@@ -116,19 +129,19 @@ def test_all_33_reference_can_be_run_via_runner(parsed_tasks):
 # === Block / id uniqueness ===
 
 
-def test_all_33_ids_unique(parsed_tasks):
+def test_all_ids_unique(parsed_tasks):
     ids = [t.id for t in parsed_tasks]
     assert len(ids) == len(set(ids)), (
         f"Duplicate ids: {[i for i in ids if ids.count(i) > 1]}"
     )
 
 
-def test_all_33_hashes_unique(parsed_tasks):
+def test_all_hashes_unique(parsed_tasks):
     hashes = [t.content_hash for t in parsed_tasks]
     assert len(hashes) == len(set(hashes)), "Duplicate content hashes"
 
 
-def test_all_33_block_letter_matches_dir(parsed_tasks):
+def test_all_block_letter_matches_dir(parsed_tasks):
     """Task.block should match the parent dir's block letter."""
     for task in parsed_tasks:
         dir_name = task.md_path.parent.name
@@ -141,12 +154,12 @@ def test_all_33_block_letter_matches_dir(parsed_tasks):
             )
 
 
-def test_all_33_slug_is_parent_dir(parsed_tasks):
+def test_all_slug_is_parent_dir(parsed_tasks):
     for task in parsed_tasks:
         assert task.slug == task.md_path.parent.name
 
 
-def test_all_33_levels_valid(parsed_tasks):
+def test_all_levels_valid(parsed_tasks):
     for task in parsed_tasks:
         assert task.level in ("easy", "medium", "hard"), (
             f"{task.id}: bad level {task.level!r}"
@@ -270,18 +283,18 @@ def test_student_stub_returns_none(parsed_tasks):
 # === Block distribution ===
 
 
-def test_block_distribution(parsed_tasks):
+def test_block_distribution(legacy_tasks):
     """Verify expected blocks: 1, A, B, C, D, F, G, H."""
-    blocks = {t.block for t in parsed_tasks}
+    blocks = {t.block for t in legacy_tasks}
     expected = {"1", "A", "B", "C", "D", "F", "G", "H"}
     assert blocks == expected, (
         f"Unexpected blocks: {blocks - expected} or missing: {expected - blocks}"
     )
 
 
-def test_block_task_counts(parsed_tasks):
+def test_block_task_counts(legacy_tasks):
     """Verify task counts per block match the expected distribution."""
-    counts = Counter(t.block for t in parsed_tasks)
+    counts = Counter(t.block for t in legacy_tasks)
     expected = {"F": 5, "G": 7, "1": 5, "D": 5, "H": 8, "A": 1, "B": 1, "C": 1}
     for block, count in expected.items():
         assert counts[block] == count, (
@@ -289,5 +302,6 @@ def test_block_task_counts(parsed_tasks):
         )
 
 
-def test_total_task_count(parsed_tasks):
-    assert len(parsed_tasks) == 33
+def test_total_task_count(legacy_tasks, parsed_tasks, task_files):
+    assert len(parsed_tasks) == len(task_files)
+    assert len(legacy_tasks) == 33

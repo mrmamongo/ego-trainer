@@ -21,6 +21,9 @@ export interface CatalogTask {
 /** Minimal progress/evidence shape used for status classification. */
 export interface StatusInput {
     status: string;
+    effective_version?: string | null;
+    credited?: boolean | null;
+    review_status?: string | null;
     passed_tests?: number;
     attempts?: number;
 }
@@ -115,6 +118,12 @@ export function taskState(
     defenseRequired: boolean | null
 ): TaskState {
     if (!progress) return 'new';
+    if (typeof progress.credited === 'boolean') {
+        if (progress.effective_version !== task.version) return 'new';
+        if (progress.credited) return 'passed';
+        if (progress.review_status === 'returned') return 'started';
+        if (isPassedStatus(progress.status)) return 'defense';
+    }
     if (isPassedStatus(progress.status)) {
         if (!defenseRequired) return 'passed';
         return evidenceMatches(evidence, progress, task) && normalizeStatus(evidence?.understanding) === 'confirmed'

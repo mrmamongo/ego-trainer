@@ -19,7 +19,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from ego.parser import parse_task_file
-from ego_server import ai_config
+from ego_server import ai_config, model_registry
 from ego_server.ai_config import ModelSettings
 from ego_server.ai_models import AIAccount, GuardVerdict, MessageRequest, SessionCreate, TutorDraft
 from ego_server.db_helpers import get_task_meta
@@ -300,6 +300,8 @@ async def _call(db, student_id, request_id, purpose, model, messages, settings):
             now(),
         ),
     )
+    if failure is None and result.get("choices"):
+        model_registry.record_usage(db, model._registry_id)
     db.commit()
     if failure:
         if isinstance(failure, asyncio.CancelledError):

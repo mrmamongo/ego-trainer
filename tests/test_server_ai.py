@@ -213,6 +213,11 @@ def test_encrypted_config_persists_and_keys_are_never_returned(env):
     with connect() as db:
         assert get_settings(db).main.model == "new-model"
         assert get_settings(db).main.api_key.get_secret_value() == "secret-test-key"
+    config["main"]["base_url"] = "https://other.invalid/v1"
+    assert client.put("/admin/ai/settings", headers=headers["root"], json=config).status_code == 409
+    config["main"]["api_key"] = ""
+    cleared = client.put("/admin/ai/settings", headers=headers["root"], json=config)
+    assert cleared.status_code == 200 and not cleared.json()["main"]["api_key_set"]
 
 
 def test_credit_is_idempotent(env):
@@ -471,6 +476,8 @@ def test_provider_url_rejects_credentials_queries_and_metadata():
 
 
 def test_teacher_understanding_read_is_scoped_and_excludes_code_and_billing(env):
+    from tests.conftest import assign_test_mentor
+
     client, headers, connect = env
     with connect() as database:
         database.execute(
@@ -485,6 +492,8 @@ def test_teacher_understanding_read_is_scoped_and_excludes_code_and_billing(env)
     assert client.get(endpoint).status_code == 401
     assert client.get(endpoint, headers=headers["bob"]).status_code == 403
     own = client.get(endpoint, headers=headers["alice"])
+    assert client.get(endpoint, headers=headers["root"]).status_code == 403
+    assign_test_mentor("root", "alice")
     teacher = client.get(endpoint, headers=headers["root"])
     assert own.status_code == teacher.status_code == 200
     assert own.json() == teacher.json()
@@ -497,4 +506,4 @@ def test_teacher_understanding_read_is_scoped_and_excludes_code_and_billing(env)
     assert result["evidence"][0]["quote"] == "My own explanation"
     assert "student_code" not in result and "balance_usd" not in result
     assert client.get("/admin/ai/settings", headers=headers["root"]).status_code == 403
-    assert client.get("/progress/unknown/understanding", headers=headers["root"]).status_code == 404
+    assert client.get("/progress/unknown/understanding", headers=headers["root"]).status_code == 403

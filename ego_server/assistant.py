@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
+from ego_server import model_registry
 from ego_server.service_settings import ConsoleSettings, settings_snapshot
 
 
@@ -529,6 +530,8 @@ async def _stream_reply(
             db.execute(
                 "UPDATE admin_chat_sessions SET updated_at=? WHERE id=?", (now(), session_id)
             )
+            if final_status in {"complete", "truncated"}:
+                model_registry.record_usage(db, config._registry_id)
             db.commit()
         finally:
             db.close()

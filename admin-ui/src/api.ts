@@ -76,6 +76,7 @@ export interface CatalogTaskDTO {
 	version: string;
 	breaking: boolean;
 	md_path: string;
+	challenge_stage?: number | null;
 	folder_id: string | null;
 	project_id: string | null;
 }
@@ -122,7 +123,7 @@ export function getBaseUrl(): string {
 	return window.location.origin;
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
 	const token = getToken();
 	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
 	if (token) headers['Authorization'] = `Bearer ${token}`;
@@ -143,11 +144,12 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 		const detail = typeof data.detail === 'string' ? data.detail
 			: Array.isArray(data.detail) ? data.detail.map((e: { msg?: string }) => e.msg || 'Invalid field').join('; ')
 			: `HTTP ${resp.status}`;
-		throw new Error(detail);
+		throw Object.assign(new Error(detail), { status: resp.status });
 	}
 	if (resp.status === 204) {
 		return undefined as T;
 	}
+	if (resp.headers.get('content-type')?.startsWith('text/csv')) return await resp.blob() as T;
 	const data = await resp.json().catch(() => ({}));
 	return data as T;
 }
@@ -219,12 +221,6 @@ export interface AgentAccess {
 	window: string | null;
 }
 
-type AgentAccessUpdate = { enabled: false } | { enabled: true; models: string[]; token_limit: number };
-
-export function studentAgentAccess(studentId: string, body?: AgentAccessUpdate): Promise<AgentAccess> {
-	return request<AgentAccess>(body ? 'PUT' : 'GET', `/admin/vibe/students/${encodeURIComponent(studentId)}/access`, body);
-}
-
 export function studentAgentBehavior(studentId: string, body?: AgentBehavior): Promise<AgentBehavior> {
 	return request<AgentBehavior>(body ? 'PUT' : 'GET', `/admin/vibe/students/${encodeURIComponent(studentId)}/behavior`, body);
 }
@@ -240,18 +236,6 @@ export interface ModelRegistrySnapshot {
 	configured_models: string[];
 }
 
-export function getModelRegistry(): Promise<ModelRegistrySnapshot> {
-	return request('GET', '/admin/model-registry');
-}
-
-export function refreshOpenCodeGo(revision: number, apiKey?: string): Promise<ModelRegistrySnapshot> {
-	return request('POST', '/admin/model-registry/opencode-go/catalog', { revision, api_key: apiKey });
-}
-
-export function applyOpenCodeGoModels(revision: number, models: string[]): Promise<ModelRegistrySnapshot> {
-	return request('PUT', '/admin/model-registry/opencode-go/models', { revision, models });
-}
-
 export async function createUser(username: string, password: string, role: string): Promise<unknown> {
 	return request<unknown>('POST', '/admin/users', { username, password, role });
 }
@@ -262,10 +246,6 @@ export async function updateRole(userId: string, role: string): Promise<unknown>
 
 export async function resetPassword(userId: string, password: string): Promise<unknown> {
 	return request<unknown>('PUT', `/admin/users/${userId}/password`, { password });
-}
-
-export async function deleteUser(userId: string): Promise<void> {
-	return request<void>('DELETE', `/admin/users/${userId}`);
 }
 
 // === Overview & Catalog ===
@@ -330,6 +310,14 @@ export interface TaskStudioDTO {
 	version_policy: string | null;
 	writable: boolean;
 	read_only_reason: string;
+	challenge?: {
+		stage: number;
+		name: string;
+		workspace: { entry: string; include: string[]; max_files: number; max_bytes: number };
+		starter: Record<string, string>;
+		solution: Record<string, string>;
+		stage_solution: Record<string, string>;
+	} | null;
 }
 
 export interface StudioCandidateBody {
@@ -395,6 +383,7 @@ export interface AISubmission {
     evidence: { stage: string; quote: string }[];
 }
 export interface AIModelConfig {
+    registry_provider?: string;
     base_url: string; model: string; api_key_set?: boolean; api_key?: string;
     input_usd_per_million: number | string; output_usd_per_million: number | string;
     max_output_tokens: number; json_mode: boolean;

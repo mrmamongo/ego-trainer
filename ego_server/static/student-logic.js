@@ -39,6 +39,12 @@
 
   function taskState(task, progress, evidence, defenseRequired) {
     if (!progress) return 'new';
+    if (typeof progress.credited === 'boolean') {
+      if (progress.effective_version !== task.version) return 'new';
+      if (progress.credited) return 'passed';
+      if (progress.review_status === 'returned') return 'started';
+      if (isPassedStatus(progress.status)) return 'defense';
+    }
     if (isPassedStatus(progress.status)) {
       if (!defenseRequired) return 'passed';
       return evidenceMatches(evidence, progress, task) && normalizeStatus(evidence?.understanding) === 'confirmed'

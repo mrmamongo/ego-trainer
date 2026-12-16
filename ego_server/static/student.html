@@ -14,7 +14,7 @@
   </script>
   <title>Мой курс — Cogito</title>
   <link rel="icon" href="/static/branding/favicon.ico" sizes="any">
-  <link rel="stylesheet" href="/static/student.css?v=af94ff9d89cd">
+  <link rel="stylesheet" href="/static/student.css?v=7e6e7ee60dc6">
 </head>
 <body>
   <a class="skip-link" href="#view-content">К содержимому</a>
@@ -82,6 +82,7 @@
           <div><p class="eyebrow">Учебный путь</p><h2>Мой курс</h2></div>
           <button id="sidebar-close" class="sidebar-close" type="button" aria-label="Закрыть список задач">×</button>
         </div>
+        <select id="course-picker" class="course-picker" aria-label="Учебный курс" hidden></select>
         <a class="sidebar-vibe" href="/student?view=vibe" data-nav="vibe">Вайбкодинг <span aria-hidden="true">›</span></a>
         <div class="sidebar-search search-box"><input id="sidebar-search" type="search" placeholder="Найти задачу или теорию" aria-label="Поиск по задачам и теории"></div>
         <div id="sidebar-progress" class="sidebar-progress"></div>
@@ -95,8 +96,8 @@
   </main>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <noscript><p class="noscript">Для кабинета нужен JavaScript. Включи его в браузере и обнови страницу.</p></noscript>
-  <script src="/static/student-logic.js" defer></script>
+  <script src="/static/student-logic.js?v=4d63accbb0e4" defer></script>
   <script src="/static/student-markdown.js" defer></script>
-  <script src="/static/student.js?v=d1586222d897" defer></script>
+  <script src="/static/student.js?v=4754b2b9cf2e" defer></script>
 </body>
 </html>

@@ -25,6 +25,8 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Query, Response, status
 
 from ego_server.deps import CurrentUser, DbDep
+from ego_server.learning import can_supervise, require_task_access
+from ego_server.review_progress import progress_rows
 from ego_server.models import (
     BreakdownDTO,
     ProgressActivity,
@@ -46,6 +48,7 @@ async def push_progress(body: ProgressPush, db: DbDep, user: CurrentUser) -> Pro
     Validates that the task exists in the DB before storing.
     """
     student_id = user["sub"]
+    require_task_access(db, user, body.task_id)
 
     # Validate task exists.
     task_row = db.execute("SELECT id FROM tasks WHERE id = ?", (body.task_id,)).fetchone()
@@ -64,82 +67,14 @@ async def push_progress(body: ProgressPush, db: DbDep, user: CurrentUser) -> Pro
 
     now = datetime.now(timezone.utc).isoformat()
 
-    # Upsert progress (student_id, task_id, version).
-    existing = db.execute(
-        "SELECT attempts FROM progress WHERE student_id = ? AND task_id = ? AND version = ?",
-        (student_id, body.task_id, body.version),
-    ).fetchone()
+    from ego_server.review_runs import record_attempt
 
-    if existing is None:
-        attempts = 1
-        db.execute(
-            """INSERT INTO progress
-            (student_id, task_id, version, status, attempts,
-             passed_tests, total_tests, last_run_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                student_id,
-                body.task_id,
-                body.version,
-                body.status,
-                attempts,
-                body.passed_tests,
-                body.total_tests,
-                now,
-            ),
-        )
-    else:
-        attempts = existing["attempts"] + 1
-        db.execute(
-            """UPDATE progress SET
-            status = ?, attempts = ?, passed_tests = ?,
-            total_tests = ?, last_run_at = ?
-            WHERE student_id = ? AND task_id = ? AND version = ?""",
-            (
-                body.status,
-                attempts,
-                body.passed_tests,
-                body.total_tests,
-                now,
-                student_id,
-                body.task_id,
-                body.version,
-            ),
-        )
-
-    # Insert run log.
-    import uuid
-
-    run_id = uuid.uuid4().hex[:12]
-    db.execute(
-        """INSERT INTO runs
-        (id, student_id, task_id, version, solution_hash, status, log, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (
-            run_id,
-            student_id,
-            body.task_id,
-            body.version,
-            body.solution_hash,
-            body.status,
-            body.log[:8192],  # truncate to 8KB
-            now,
-        ),
+    record_attempt(
+        db, student_id, body.task_id, body.version, body.status, body.passed_tests,
+        body.total_tests, body.solution_hash, body.log, now, source="push",
     )
-
-    db.commit()
-
-    return ProgressRow(
-        student_id=student_id,
-        solution_hash=body.solution_hash,
-        task_id=body.task_id,
-        version=body.version,
-        status=body.status,
-        attempts=attempts,
-        passed_tests=body.passed_tests,
-        total_tests=body.total_tests,
-        last_run_at=now,
-    )
+    rows = progress_rows(db, student_id, body.task_id)
+    return ProgressRow(**next(r for r in rows if r["version"] == body.version))
 
 
 @router.get("/me", response_model=list[ProgressRow])
@@ -193,44 +128,20 @@ async def get_progress(
 ) -> list[ProgressRow]:
     """List all progress entries for a student.
 
-    Mentors/admins can view any student's progress; a student may also view
-    their own progress (needed by the VSCode extension dashboard).
+    Teachers are scoped to their assigned learners. Students may view their own results.
     """
-    if user["role"] not in ("mentor", "admin") and user["sub"] != student_id:
+    if user["sub"] != student_id and not can_supervise(db, user, student_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Requires role: mentor, admin",
         )
-    rows = db.execute(
-        """SELECT student_id, task_id, version, status, attempts,
-                  passed_tests, total_tests, last_run_at,
-                  (SELECT solution_hash FROM runs WHERE runs.student_id = progress.student_id
-                   AND runs.task_id = progress.task_id AND runs.version = progress.version
-                   AND runs.created_at = progress.last_run_at ORDER BY id DESC LIMIT 1) AS solution_hash
-           FROM progress WHERE student_id = ?
-           ORDER BY task_id, version""",
-        (student_id,),
-    ).fetchall()
-    return [
-        ProgressRow(
-            student_id=r["student_id"],
-            task_id=r["task_id"],
-            version=r["version"],
-            status=r["status"],
-            attempts=r["attempts"],
-            passed_tests=r["passed_tests"],
-            total_tests=r["total_tests"],
-            last_run_at=r["last_run_at"],
-            solution_hash=r["solution_hash"],
-        )
-        for r in rows
-    ]
+    return [ProgressRow(**row) for row in progress_rows(db, student_id)]
 
 
 @router.get("/{student_id}/understanding")
 async def get_understanding(student_id: str, db: DbDep, user: CurrentUser) -> list[dict]:
     """Teachers can read evidence; students can read only their own results."""
-    if user["role"] not in ("mentor", "admin") and user["sub"] != student_id:
+    if user["sub"] != student_id and not can_supervise(db, user, student_id):
         raise HTTPException(403, "Requires role: mentor, admin")
     from ego_server.ai import submission_views
 
@@ -245,6 +156,6 @@ async def get_breakdown(
     project: Annotated[str | None, Query(description="Project id, e.g. xl-a")] = None,
 ) -> BreakdownDTO:
     """Per-tag breakdown for a student. Mentors/admins only (same as /understanding)."""
-    if user["role"] not in ("mentor", "admin"):
+    if not can_supervise(db, user, student_id):
         raise HTTPException(403, "Requires role: mentor, admin")
     return BreakdownDTO(**breakdown(db, student_id, project))

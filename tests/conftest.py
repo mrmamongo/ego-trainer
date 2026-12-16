@@ -7,7 +7,7 @@ import pytest
 
 @pytest.fixture
 def tasks_dir() -> Path:
-    """Path to docs/tasks/ with the 60 markdown task files."""
+    """Path to the legacy exercises and project catalogs."""
     return Path(__file__).parent.parent / "docs" / "tasks"
 
 
@@ -40,3 +40,23 @@ def create_test_user(client, username: str, password: str, role: str) -> tuple[s
     response = client.post("/auth/login", json={"username": username, "password": password})
     assert response.status_code == 200, f"login failed for {role}: {response.text}"
     return response.json()["access_token"], user_id
+
+
+def assign_test_mentor(mentor_id: str, student_id: str) -> None:
+    """Grant a mentor the same learner scope as a classroom assignment."""
+    from ego_server.db import get_connection
+
+    conn = get_connection()
+    try:
+        group_id = f"group-{mentor_id}"
+        conn.execute(
+            "INSERT OR IGNORE INTO study_groups (id, name, mentor_id) VALUES (?, ?, ?)",
+            (group_id, group_id, mentor_id),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO study_members (group_id, student_id) VALUES (?, ?)",
+            (group_id, student_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()

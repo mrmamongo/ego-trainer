@@ -130,6 +130,15 @@ test('defense_required turns a passed-but-unconfirmed solution into defense', ()
     assert.equal(taskState(t, passed, undefined, null), 'passed');
 });
 
+test('a teacher decision is attached to the graded version, independently of the test result', () => {
+    const task = { id: 'V1', version: '1.2.0' };
+    const row = { task_id: 'V1', version: '1.1.0', effective_version: '1.2.0', status: 'failed' };
+    assert.equal(taskState(task, { ...row, credited: true }, null, true), 'passed');
+    assert.equal(taskState(task, { ...row, credited: false, review_status: 'returned' }, null, true), 'started');
+    assert.equal(taskState(task, { ...row, credited: false, status: 'passed' }, null, false), 'defense');
+    assert.equal(taskState(task, { ...row, credited: true, effective_version: null }, null, false), 'new');
+});
+
 test('evidence for another version or solution does not confirm the task', () => {
     const t = { id: 'V1', version: '2.0.0' };
     const passed = { task_id: 'V1', version: '2.0.0', status: 'passed', solution_hash: 'h2' };

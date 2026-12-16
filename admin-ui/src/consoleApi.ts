@@ -50,7 +50,7 @@ export const saveSettings = (draft: SettingsDraft, api_key?: string, clear_api_k
 export const testAI = () => json<{ ok: boolean; model: string; latency_ms: number; answer: string }>('POST', '/settings/ai/test');
 export const listModels = () => json<string[]>('GET', '/settings/ai/models');
 export const exportDeployment = async () => (await response('GET', '/settings/deployment')).text();
-export const syncContent = (path: string) => json<{ added: number; updated: number; skipped: number; errors: number; status: string }>('POST', '/sync-tasks', { path, source: 'manual' });
+export const syncContent = (path: string, expected_plan: string) => json<{ added: number; updated: number; skipped: number; errors: number; status: string }>('POST', '/sync-tasks', { path, source: 'manual', expected_plan });
 export const syncLog = () => json<Array<{ id: number; status: string; finished_at: string; errors: number; error_details: string }>>('GET', '/sync/log');
 export const listChats = () => json<ChatSession[]>('GET', '/assistant/sessions');
 export const newChat = () => json<ChatSession>('POST', '/assistant/sessions', { title: 'Новый чат' });

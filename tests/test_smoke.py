@@ -23,6 +23,10 @@ def test_cli_version(capsys):
     assert "ego" in captured.out
 
 
-def test_33_task_files_exist(tasks_dir):
-    files = list(tasks_dir.rglob("*.md"))
-    assert len(files) == 33, f"Expected 33 task .md files, got {len(files)}"
+def test_legacy_and_project_tasks_exist(tasks_dir, task_files):
+    legacy = {path for path in task_files if path.parent.parent == tasks_dir}
+    assert len(legacy) == 33
+    assert {path.relative_to(tasks_dir).parts[0] for path in set(task_files) - legacy} >= {
+        "START", "OOP", "XL-A"
+    }
+    assert not any(path.name.startswith(("stage_", "lesson_")) for path in task_files)
