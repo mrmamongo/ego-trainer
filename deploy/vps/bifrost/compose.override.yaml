@@ -16,6 +16,7 @@ services:
       - cogito_models
     volumes:
       - bifrost-data:/app/data
+      - ./bifrost/local-models.json:/app/local-models.json:ro
       - ./bifrost/config.json:/app/data/config.json:ro
     restart: unless-stopped
     init: true

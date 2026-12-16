@@ -79,6 +79,9 @@ management access and the public discovery URL after the switch.
 The gateway has no published ports. Only Cogito and Bifrost share the
 `cogito_models` network. The public API goes through Cogito at `/vibe/v1`.
 Publishing models and issuing student access are separate administrator actions.
+The gateway boots with empty local pricing and model-parameter maps so it can
+restart without fetching external catalogs. Use the Cogito registry for
+provider model selection and tutor prices. Pi quotas are measured in tokens.
 
 Back up the `cogito_bifrost-data` volume and the root-only `/opt/cogito/bifrost/`
 directory together. Keep the key stable across restarts. The first-install

@@ -705,6 +705,9 @@ def test_bifrost_bootstrap_and_future_releases_retain_private_gateway(tmp_path, 
     assert client["encrypted_provider_keys"] and not client["student_limits"]
     assert not client["providers"]
     assert "BIFROST_ENCRYPTION_KEY" not in (folder / "cogito.env").read_text()
+    assert json.loads((folder / "local-models.json").read_text()) == {}
+    pricing = json.loads((folder / "config.json").read_text())["framework"]["pricing"]
+    assert pricing["pricing_url"] == pricing["model_parameters_url"] == "file:///app/local-models.json"
     out = capsys.readouterr().out + str(fake.calls)
     assert client["admin_password"] not in out and env["BIFROST_ENCRYPTION_KEY"] not in out
     overlay = root / "compose.override.yaml"

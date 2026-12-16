@@ -974,7 +974,8 @@ class Release:
             if directory.is_symlink():
                 raise ReleaseError("Bifrost directory must be local")
             if directory.exists() or self.managed_gateway:
-                if not all((directory / f).is_file() for f in ("config.json", "gateway.env", "cogito.env")):
+                required = ("config.json", "local-models.json", "gateway.env", "cogito.env")
+                if not all((directory / f).is_file() for f in required):
                     raise ReleaseError("Incomplete Bifrost installation, restore the original keys")
             elif self.run(["docker", "volume", "ls", "-q", "--filter",
                            "name=^cogito_bifrost-data$"], mutating=False).strip():
@@ -1006,6 +1007,9 @@ class Release:
                             file.write(value)
                     shutil.copyfile(BIFROST_FILES / "config.json", directory / "config.json")
                     (directory / "config.json").chmod(0o644)
+                    # Model selection and pricing come from the Cogito registry.
+                    (directory / "local-models.json").write_text("{}\n", encoding="utf-8")
+                    (directory / "local-models.json").chmod(0o644)
                 template = (BIFROST_FILES / self.overlay.name).read_text(encoding="utf-8")
                 with self.overlay.open("x", encoding="utf-8") as file:
                     file.write(template)

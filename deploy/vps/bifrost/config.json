@@ -22,6 +22,8 @@
   },
   "framework": {
     "pricing": {
+      "pricing_url": "file:///app/local-models.json",
+      "model_parameters_url": "file:///app/local-models.json",
       "mcp_library_sync_interval": 0,
       "live_models_sync_interval": 0
     }
