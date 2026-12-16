@@ -1,5 +1,5 @@
 import type { AIAccount, AISession, AISubmission } from './aiTypes';
-import { fetchEgoDiscovery, type EgoDiscovery } from './discovery';
+import { fetchEgoDiscovery, normalizeCogitoServerUrl, type EgoDiscovery } from './discovery';
 /** API client for ego-server (FastAPI).
  *
  * All HTTP calls go through this module. Token is stored in VSCode
@@ -156,7 +156,7 @@ export class EgoApi {
     private discoveryRequest?: Promise<EgoDiscovery | null>;
 
     constructor(serverUrl: string, token?: string, private readonly discover = false) {
-        this.serverUrl = serverUrl.trim().replace(/\/+$/, '');
+        this.serverUrl = normalizeCogitoServerUrl(serverUrl);
         this.token = token;
     }
 

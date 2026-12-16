@@ -29,8 +29,18 @@ function parseHttpUrl(value: unknown, base?: URL): URL | undefined {
     } catch { /* Invalid URL. */ }
 }
 
+export function normalizeCogitoServerUrl(value: string): string {
+    const configured = value.trim().replace(/\/+$/, '');
+    const url = parseHttpUrl(configured);
+    if (url?.origin !== 'http://cogito.born-in-july.ru') return configured;
+    // The public deployment redirects HTTP before discovery. Start with HTTPS
+    // so the redirect guard remains in effect for all other responses.
+    url.protocol = 'https:';
+    return url.href.replace(/\/+$/, '');
+}
+
 export async function fetchEgoDiscovery(bootstrapUrl: string): Promise<EgoDiscovery | null> {
-    const bootstrap = parseHttpUrl(bootstrapUrl.trim());
+    const bootstrap = parseHttpUrl(normalizeCogitoServerUrl(bootstrapUrl));
     if (!bootstrap) throw new EgoDiscoveryError('Укажи корректный HTTP(S)-адрес сервера Cogito.');
 
     let response: Response;
